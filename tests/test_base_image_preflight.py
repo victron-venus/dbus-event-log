@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import lzma
 import sys
+import types
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -60,8 +64,14 @@ def checkout(
     (tmp_path / "docker").mkdir(parents=True, exist_ok=True)
     (tmp_path / "Dockerfile").write_text(f"FROM {reference}@{digest}\n", encoding="utf-8")
     (tmp_path / "docker/debian.sources").write_text(
+        "Types: deb\n"
         f"URIs: https://snapshot.debian.org/archive/debian/{snapshot}/\n"
-        f"URIs: https://snapshot.debian.org/archive/debian-security/{snapshot}/\n",
+        "Suites: trixie trixie-updates\n"
+        "Components: main\n\n"
+        "Types: deb\n"
+        f"URIs: https://snapshot.debian.org/archive/debian-security/{snapshot}/\n"
+        "Suites: trixie-security\n"
+        "Components: main\n",
         encoding="utf-8",
     )
     (tmp_path / "docker/install-system-deps.py").write_text(
@@ -247,3 +257,179 @@ def test_malformed_record_is_rejected(tmp_path: Path) -> None:
     (broken / "docker/base-image-packages.json").write_text("{", encoding="utf-8")
     with pytest.raises(MODULE.PreflightError, match="invalid JSON"):
         MODULE.verify(broken)
+
+
+ARCHIVE = "https://snapshot.debian.org/archive/debian/" + SNAPSHOT
+
+
+def test_record_rewrites_the_inventory_from_the_pinned_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One command replaces transcribing the image and snapshot versions by hand."""
+    root = checkout(tmp_path)
+    newer = {
+        "libc6": "2.41-12+deb13u6",
+        "libc6-dev": "2.41-12+deb13u6",
+        "zlib1g": "1:1.4-1",
+        "zlib1g-dev": "1:1.4-1",
+    }
+    with (
+        patch.object(
+            MODULE,
+            "image_versions",
+            return_value={"libc6": newer["libc6"], "zlib1g": newer["zlib1g"]},
+        ),
+        patch.object(MODULE, "snapshot_versions", return_value=newer),
+    ):
+        assert MODULE.main(["--record", "--root", str(root)]) == 0
+    record = json.loads((root / "docker/base-image-packages.json").read_text(encoding="utf-8"))
+    assert record["packages"] == {
+        "libc6": {"image": newer["libc6"], "snapshot": newer["libc6"]},
+        "libc6-dev": {"snapshot": newer["libc6-dev"]},
+        "zlib1g": {"image": newer["zlib1g"], "snapshot": newer["zlib1g"]},
+        "zlib1g-dev": {"snapshot": newer["zlib1g-dev"]},
+    }
+    assert MODULE.verify(root)[1] == []
+    assert "Recorded" in capsys.readouterr().out
+
+
+def test_record_refuses_a_snapshot_older_than_the_image(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Recording a snapshot APT cannot install would only move the failure later."""
+    root = checkout(tmp_path)
+    path = root / "docker/base-image-packages.json"
+    before = path.read_text(encoding="utf-8")
+    stale = {
+        **AVAILABLE,
+        "libc6": "2.41-12+deb13u4",
+        "libc6-dev": "2.41-12+deb13u4",
+    }
+    with (
+        patch.object(MODULE, "image_versions", return_value=INSTALLED),
+        patch.object(MODULE, "snapshot_versions", return_value=stale),
+    ):
+        assert MODULE.main(["--record", "--root", str(root)]) == 1
+    assert "is older than" in capsys.readouterr().err
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_record_refuses_dev_versions_that_cannot_resolve(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A snapshot whose -dev package depends on a missing version is not recorded."""
+    root = checkout(tmp_path)
+    path = root / "docker/base-image-packages.json"
+    before = path.read_text(encoding="utf-8")
+    split = {**AVAILABLE, "zlib1g-dev": "1:1.3.dfsg+really1.3.1-1+b1"}
+    with (
+        patch.object(MODULE, "image_versions", return_value=INSTALLED),
+        patch.object(MODULE, "snapshot_versions", return_value=split),
+    ):
+        assert MODULE.main(["--record", "--root", str(root)]) == 1
+    assert "zlib1g-dev 1:1.3.dfsg+really1.3.1-1+b1" in capsys.readouterr().err
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_highest_version_follows_dpkg_ordering(capsys: pytest.CaptureFixture[str]) -> None:
+    """The recorded version is the one APT installs, not the string maximum."""
+    found = {
+        "libc6": {"2.41-12+deb13u4", "2.41-12+deb13u10"},
+        "libc6-dev": {"2.41-12+deb13u10"},
+        "zlib1g": {"1:1.3-1"},
+        "zlib1g-dev": {"1:1.3-1"},
+    }
+    assert MODULE.highest(found, SNAPSHOT) == {
+        "libc6": "2.41-12+deb13u10",
+        "libc6-dev": "2.41-12+deb13u10",
+        "zlib1g": "1:1.3-1",
+        "zlib1g-dev": "1:1.3-1",
+    }
+    assert "recording 2.41-12+deb13u10" in capsys.readouterr().out
+    with pytest.raises(MODULE.PreflightError, match="offers no libc6-dev"):
+        MODULE.highest({**found, "libc6-dev": set()}, SNAPSHOT)
+
+
+def test_index_is_checked_against_the_snapshot_release() -> None:
+    """The downloaded index must be the one the snapshot publishes."""
+    index = lzma.compress(
+        b"Package: libc6\nVersion: 2.41-12+deb13u5\nArchitecture: amd64\n\n"
+        b"Package: gcc\nVersion: 14\n\n"
+    )
+    digest = hashlib.sha256(index).hexdigest()
+    release = f"SHA256:\n {digest} {len(index)} main/binary-amd64/Packages.xz\n"
+    with patch.object(MODULE, "fetch", side_effect=[release.encode(), index]):
+        found = MODULE.index_versions(ARCHIVE, "trixie", "main", "amd64")
+    assert found["libc6"] == {"2.41-12+deb13u5"}
+    assert found["libc6-dev"] == set()
+    tampered = release.replace(digest, "0" * 64).encode()
+    with (
+        patch.object(MODULE, "fetch", side_effect=[tampered, index]),
+        pytest.raises(MODULE.PreflightError, match="does not match its published"),
+    ):
+        MODULE.index_versions(ARCHIVE, "trixie", "main", "amd64")
+    with (
+        patch.object(MODULE, "fetch", return_value=release.encode()),
+        pytest.raises(MODULE.PreflightError, match=r"lists no main/binary-arm64/Packages.xz"),
+    ):
+        MODULE.index_versions(ARCHIVE, "trixie", "main", "arm64")
+
+
+def test_image_versions_uses_one_container_run() -> None:
+    """Only the pinned digest is executed, and failures name the docker error."""
+    output = types.SimpleNamespace(
+        returncode=0, stdout="libc6 2.41-12+deb13u5\nzlib1g 1:1.3.dfsg+really1.3.1-1+deb13u1\n"
+    )
+    with patch.object(MODULE.subprocess, "run", return_value=output) as run:
+        assert MODULE.image_versions(REFERENCE) == INSTALLED
+    command = run.call_args.args[0]
+    assert command[:5] == ["docker", "run", "--rm", "--pull=missing", REFERENCE]
+    assert command[6:] == [
+        "-W",
+        "-f=${Package} ${Version}\n",
+        "libc6",
+        "zlib1g",
+    ]
+    refused = types.SimpleNamespace(returncode=125, stdout="", stderr="daemon is not running")
+    with (
+        patch.object(MODULE.subprocess, "run", return_value=refused),
+        pytest.raises(MODULE.PreflightError, match="daemon is not running"),
+    ):
+        MODULE.image_versions(REFERENCE)
+    with (
+        patch.object(MODULE.subprocess, "run", side_effect=FileNotFoundError("docker")),
+        pytest.raises(MODULE.PreflightError, match="cannot run docker"),
+    ):
+        MODULE.image_versions(REFERENCE)
+
+
+def test_checked_in_record_is_what_record_renders() -> None:
+    """--record reproduces the committed file byte for byte from the same data."""
+    path = ROOT / "docker/base-image-packages.json"
+    text = path.read_text(encoding="utf-8")
+    record = json.loads(text)
+    rebuilt = MODULE.build_record(
+        record["image"],
+        record["digest"],
+        record["snapshot"],
+        {name: entry["image"] for name, entry in record["packages"].items() if "image" in entry},
+        {name: entry["snapshot"] for name, entry in record["packages"].items()},
+    )
+    assert json.dumps(rebuilt, indent=2) + "\n" == text
+
+
+def test_archives_come_from_the_pinned_sources(tmp_path: Path) -> None:
+    """The suites and components read are exactly the ones the build uses."""
+    archives = MODULE.read_archives(ROOT / "docker/debian.sources")
+    assert [
+        (uri.rsplit("/", 1)[-1], suites, components) for uri, suites, components in archives
+    ] == [
+        (SNAPSHOT, ("trixie", "trixie-updates"), ("main",)),
+        (SNAPSHOT, ("trixie-security",), ("main",)),
+    ]
+    broken = tmp_path / "debian.sources"
+    broken.write_text(
+        f"URIs: https://snapshot.debian.org/archive/debian/{SNAPSHOT}/\n", encoding="utf-8"
+    )
+    with pytest.raises(MODULE.PreflightError, match="suites and components"):
+        MODULE.read_archives(broken)

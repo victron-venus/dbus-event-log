@@ -4,11 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import lzma
 import re
+import subprocess
 import sys
+import urllib.request
 from dataclasses import dataclass
+from functools import cmp_to_key
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE = "Dockerfile"
@@ -28,6 +34,15 @@ VERSION = re.compile(r"[0-9][A-Za-z0-9.+~:-]*")
 FROM = re.compile(
     r"FROM\s+([^\s@]+)@(sha256:[0-9a-f]{64})(?:\s+AS\s+\w+)?", re.IGNORECASE
 )
+ARCHITECTURES = ("amd64", "arm64")
+RELEASE_LIMIT = 4 * 1024 * 1024
+INDEX_LIMIT = 64 * 1024 * 1024
+RELEASE_HASH = re.compile(r"^ ([0-9a-f]{64}) +(\d+) (\S+)$", re.MULTILINE)
+PACKAGE_FIELDS = ("Package", "Version")
+SNAPSHOT_ARCHIVE = re.compile(
+    r"https://snapshot\.debian\.org/archive/(?:debian|debian-security)/[0-9]{8}T[0-9]{6}Z"
+)
+Archives = list[tuple[str, tuple[str, ...], tuple[str, ...]]]
 
 
 class PreflightError(ValueError):
@@ -268,18 +283,234 @@ def verify(root: Path) -> tuple[str, list[str]]:
     return summary, problems
 
 
+def read_archives(sources: Path) -> Archives:
+    """Return each pinned archive with the suites and components it serves."""
+    archives: Archives = []
+    for stanza in read_text(sources).split("\n\n"):
+        fields: dict[str, list[str]] = {}
+        for line in stanza.splitlines():
+            if line.startswith("#") or ":" not in line:
+                continue
+            key, _, value = line.partition(":")
+            fields[key.strip().lower()] = value.split()
+        if not fields:
+            continue
+        uris = [uri.rstrip("/") for uri in fields.get("uris", [])]
+        suites = tuple(fields.get("suites", []))
+        components = tuple(fields.get("components", []))
+        if len(uris) != 1 or SNAPSHOT_ARCHIVE.fullmatch(uris[0]) is None:
+            raise PreflightError(
+                f"{sources}: expected one Debian snapshot URI per stanza"
+            )
+        if not suites or not components:
+            raise PreflightError(
+                f"{sources}: expected suites and components for {uris[0]}"
+            )
+        archives.append((uris[0], suites, components))
+    if len(archives) != 2:
+        raise PreflightError(
+            f"{sources}: expected Debian and debian-security snapshots"
+        )
+    return archives
+
+
+def fetch(url: str, limit: int) -> bytes:
+    """Read one bounded document from the pinned snapshots."""
+    try:
+        # Only https://snapshot.debian.org URLs built from the pins reach here.
+        with urllib.request.urlopen(url, timeout=60) as response:
+            body: bytes = response.read(limit + 1)
+    except OSError as error:
+        raise PreflightError(f"{url}: {error}") from error
+    if len(body) > limit:
+        raise PreflightError(f"{url}: exceeds {limit} bytes")
+    return body
+
+
+def parse_versions(index: bytes, label: str) -> dict[str, set[str]]:
+    """Collect the recorded packages' versions from one Packages index."""
+    try:
+        text = lzma.decompress(index).decode("utf-8")
+    except (lzma.LZMAError, UnicodeDecodeError) as error:
+        raise PreflightError(f"{label}: unreadable package index ({error})") from error
+    found: dict[str, set[str]] = {name: set() for pair in PAIRS for name in pair}
+    for stanza in text.split("\n\n"):
+        fields = {
+            key: value.strip()
+            for key, _, value in (line.partition(":") for line in stanza.splitlines())
+            if key in PACKAGE_FIELDS
+        }
+        name = fields.get("Package", "")
+        version = fields.get("Version", "")
+        if name in found and version:
+            found[name].add(version)
+    return found
+
+
+def index_versions(
+    archive: str, suite: str, component: str, architecture: str
+) -> dict[str, set[str]]:
+    """Read one index, checked against the hashes the snapshot publishes for it."""
+    release = fetch(f"{archive}/dists/{suite}/InRelease", RELEASE_LIMIT)
+    path = f"{component}/binary-{architecture}/Packages.xz"
+    published = {
+        name: (digest, int(size))
+        for digest, size, name in RELEASE_HASH.findall(
+            release.decode("utf-8", "replace")
+        )
+    }
+    if path not in published:
+        raise PreflightError(f"{archive}/dists/{suite}/InRelease lists no {path}")
+    digest, size = published[path]
+    index = fetch(f"{archive}/dists/{suite}/{path}", INDEX_LIMIT)
+    if len(index) != size or hashlib.sha256(index).hexdigest() != digest:
+        raise PreflightError(
+            f"{path} in {suite} does not match its published InRelease hashes"
+        )
+    return parse_versions(index, f"{suite} {architecture}")
+
+
+def highest(found: dict[str, set[str]], snapshot: str) -> dict[str, str]:
+    """Choose the version APT would install for every recorded package."""
+    chosen: dict[str, str] = {}
+    for name, versions in found.items():
+        if not versions:
+            raise PreflightError(f"snapshot {snapshot} offers no {name}")
+        chosen[name] = max(versions, key=cmp_to_key(compare_versions))
+        if len(versions) > 1:
+            print(
+                f"{name}: snapshot {snapshot} offers {', '.join(sorted(versions))}; "
+                f"recording {chosen[name]}"
+            )
+    return chosen
+
+
+def snapshot_versions(archives: Archives, snapshot: str) -> dict[str, str]:
+    """Read every pinned suite for both platforms and keep the highest versions."""
+    found: dict[str, set[str]] = {name: set() for pair in PAIRS for name in pair}
+    for archive, suites, components in archives:
+        for suite in suites:
+            for component in components:
+                for architecture in ARCHITECTURES:
+                    print(f"Reading {suite} {component} {architecture} from {snapshot}")
+                    versions = index_versions(archive, suite, component, architecture)
+                    for name, offered in versions.items():
+                        found[name] |= offered
+    return highest(found, snapshot)
+
+
+def image_versions(reference: str) -> dict[str, str]:
+    """Read the pinned image's installed versions by running it once."""
+    runtimes = [runtime for runtime, _ in PAIRS]
+    command = [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=missing",
+        reference,
+        "dpkg-query",
+        "-W",
+        "-f=${Package} ${Version}\n",
+        *runtimes,
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+    except OSError as error:
+        raise PreflightError(f"cannot run docker: {error}") from error
+    if result.returncode:
+        detail = result.stderr.strip() or f"docker exited with {result.returncode}"
+        raise PreflightError(f"cannot read {reference} package versions: {detail}")
+    versions = {
+        name: version
+        for name, _, version in (
+            line.partition(" ") for line in result.stdout.splitlines()
+        )
+    }
+    missing = [runtime for runtime in runtimes if runtime not in versions]
+    if missing:
+        raise PreflightError(f"{reference} does not install {missing}")
+    return versions
+
+
+def build_record(
+    image: str,
+    digest: str,
+    snapshot: str,
+    installed: dict[str, str],
+    available: dict[str, str],
+) -> dict[str, Any]:
+    """Render the inventory document for one image and snapshot pair."""
+    packages: dict[str, dict[str, str]] = {}
+    for runtime, development in PAIRS:
+        packages[runtime] = {
+            "image": installed[runtime],
+            "snapshot": available[runtime],
+        }
+        packages[development] = {"snapshot": available[development]}
+    return {
+        "schema": 1,
+        "image": image,
+        "digest": digest,
+        "snapshot": snapshot,
+        "packages": packages,
+    }
+
+
+def record(root: Path) -> str:
+    """Rewrite the record from the pinned image and the pinned snapshot indices."""
+    image, digest = read_dockerfile(root / DOCKERFILE)
+    snapshot = read_snapshot(root / SOURCES, root / INSTALLER)
+    archives = read_archives(root / SOURCES)
+    installed = image_versions(f"{image}@{digest}")
+    available = snapshot_versions(archives, snapshot)
+    for runtime, development in PAIRS:
+        if available[development] != available[runtime]:
+            raise PreflightError(
+                f"{development} {available[development]} in snapshot {snapshot} depends on "
+                f"{runtime} (= {available[development]}) but the snapshot offers "
+                f"{available[runtime]}; pick another snapshot"
+            )
+        if compare_versions(available[runtime], installed[runtime]) < 0:
+            raise PreflightError(
+                f"{development} {available[runtime]} in snapshot {snapshot} is older than "
+                f"{runtime} {installed[runtime]} in {image}@{digest}; pick a newer snapshot "
+                "or base image"
+            )
+    document = build_record(image, digest, snapshot, installed, available)
+    (root / INVENTORY).write_text(
+        json.dumps(document, indent=2) + "\n", encoding="utf-8"
+    )
+    return Inventory(image, digest, snapshot, installed, available).reference()
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Report the recorded pair without building an image or fetching a package."""
+    """Verify the recorded pair, or rewrite it from the pinned inputs."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT, help="checkout to verify")
+    parser.add_argument(
+        "--record",
+        action="store_true",
+        help="rewrite the record from the pinned image and snapshot",
+    )
     arguments = parser.parse_args(argv)
+    label = "Base image record" if arguments.record else "Base image preflight"
     try:
+        if arguments.record:
+            summary = record(arguments.root)
+            problems = verify(arguments.root)[1]
+            if problems:
+                print(f"{label} failed:", file=sys.stderr)
+                for problem in problems:
+                    print(f"- {problem}", file=sys.stderr)
+                return 1
+            print(f"Recorded {summary}")
+            return 0
         summary, problems = verify(arguments.root)
     except PreflightError as error:
-        print(f"Base image preflight failed: {error}", file=sys.stderr)
+        print(f"{label} failed: {error}", file=sys.stderr)
         return 1
     if problems:
-        print("Base image preflight failed:", file=sys.stderr)
+        print(f"{label} failed:", file=sys.stderr)
         for problem in problems:
             print(f"- {problem}", file=sys.stderr)
         return 1

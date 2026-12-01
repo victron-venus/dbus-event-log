@@ -385,9 +385,12 @@ def highest(found: dict[str, set[str]], snapshot: str) -> dict[str, str]:
     return chosen
 
 
-def snapshot_versions(archives: Archives, snapshot: str) -> dict[str, str]:
-    """Read every pinned suite for both platforms and keep the highest versions."""
-    found: dict[str, set[str]] = {name: set() for pair in PAIRS for name in pair}
+def snapshot_versions(archives: Archives, snapshot: str) -> dict[str, dict[str, str]]:
+    """Read every pinned suite and keep, per platform, the highest version offered."""
+    found: dict[str, dict[str, set[str]]] = {
+        architecture: {name: set() for pair in PAIRS for name in pair}
+        for architecture in ARCHITECTURES
+    }
     for archive, suites, components in archives:
         for suite in suites:
             for component in components:
@@ -395,8 +398,11 @@ def snapshot_versions(archives: Archives, snapshot: str) -> dict[str, str]:
                     print(f"Reading {suite} {component} {architecture} from {snapshot}")
                     versions = index_versions(archive, suite, component, architecture)
                     for name, offered in versions.items():
-                        found[name] |= offered
-    return highest(found, snapshot)
+                        found[architecture][name] |= offered
+    return {
+        architecture: highest(versions, f"{snapshot} {architecture}")
+        for architecture, versions in found.items()
+    }
 
 
 def image_versions(reference: str) -> dict[str, str]:
@@ -462,19 +468,33 @@ def record(root: Path) -> str:
     snapshot = read_snapshot(root / SOURCES, root / INSTALLER)
     archives = read_archives(root / SOURCES)
     installed = image_versions(f"{image}@{digest}")
-    available = snapshot_versions(archives, snapshot)
-    for runtime, development in PAIRS:
-        if available[development] != available[runtime]:
+    offered = snapshot_versions(archives, snapshot)
+    for architecture, available in offered.items():
+        for runtime, development in PAIRS:
+            if available[development] != available[runtime]:
+                raise PreflightError(
+                    f"{development} {available[development]} in snapshot {snapshot} for "
+                    f"{architecture} depends on {runtime} (= {available[development]}) but "
+                    f"the snapshot offers {available[runtime]}; pick another snapshot"
+                )
+            if compare_versions(available[runtime], installed[runtime]) < 0:
+                raise PreflightError(
+                    f"{development} {available[runtime]} in snapshot {snapshot} for "
+                    f"{architecture} is older than {runtime} {installed[runtime]} in "
+                    f"{image}@{digest}; pick a newer snapshot or base image"
+                )
+    available = offered[ARCHITECTURES[0]]
+    for architecture in ARCHITECTURES[1:]:
+        disagreements = [
+            f"{name} {available[name]} but {offered[architecture][name]}"
+            for name in available
+            if offered[architecture][name] != available[name]
+        ]
+        if disagreements:
             raise PreflightError(
-                f"{development} {available[development]} in snapshot {snapshot} depends on "
-                f"{runtime} (= {available[development]}) but the snapshot offers "
-                f"{available[runtime]}; pick another snapshot"
-            )
-        if compare_versions(available[runtime], installed[runtime]) < 0:
-            raise PreflightError(
-                f"{development} {available[runtime]} in snapshot {snapshot} is older than "
-                f"{runtime} {installed[runtime]} in {image}@{digest}; pick a newer snapshot "
-                "or base image"
+                f"snapshot {snapshot} offers different versions on {ARCHITECTURES[0]} and "
+                f"{architecture} ({'; '.join(disagreements)}); pick a snapshot that offers "
+                "one version of each package for both"
             )
     document = build_record(image, digest, snapshot, installed, available)
     (root / INVENTORY).write_text(

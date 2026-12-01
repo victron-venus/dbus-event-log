@@ -279,7 +279,7 @@ def test_record_rewrites_the_inventory_from_the_pinned_inputs(
             "image_versions",
             return_value={"libc6": newer["libc6"], "zlib1g": newer["zlib1g"]},
         ),
-        patch.object(MODULE, "snapshot_versions", return_value=newer),
+        patch.object(MODULE, "snapshot_versions", return_value={"amd64": newer, "arm64": newer}),
     ):
         assert MODULE.main(["--record", "--root", str(root)]) == 0
     record = json.loads((root / "docker/base-image-packages.json").read_text(encoding="utf-8"))
@@ -307,7 +307,7 @@ def test_record_refuses_a_snapshot_older_than_the_image(
     }
     with (
         patch.object(MODULE, "image_versions", return_value=INSTALLED),
-        patch.object(MODULE, "snapshot_versions", return_value=stale),
+        patch.object(MODULE, "snapshot_versions", return_value={"amd64": stale, "arm64": stale}),
     ):
         assert MODULE.main(["--record", "--root", str(root)]) == 1
     assert "is older than" in capsys.readouterr().err
@@ -324,10 +324,56 @@ def test_record_refuses_dev_versions_that_cannot_resolve(
     split = {**AVAILABLE, "zlib1g-dev": "1:1.3.dfsg+really1.3.1-1+b1"}
     with (
         patch.object(MODULE, "image_versions", return_value=INSTALLED),
-        patch.object(MODULE, "snapshot_versions", return_value=split),
+        patch.object(MODULE, "snapshot_versions", return_value={"amd64": split, "arm64": split}),
     ):
         assert MODULE.main(["--record", "--root", str(root)]) == 1
     assert "zlib1g-dev 1:1.3.dfsg+really1.3.1-1+b1" in capsys.readouterr().err
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_record_validates_each_architecture_separately(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A lagging arm64 index cannot hide behind a newer amd64 one."""
+    root = checkout(tmp_path)
+    path = root / "docker/base-image-packages.json"
+    before = path.read_text(encoding="utf-8")
+    behind = {
+        **AVAILABLE,
+        "libc6": "2.41-12+deb13u4",
+        "libc6-dev": "2.41-12+deb13u4",
+    }
+    with (
+        patch.object(MODULE, "image_versions", return_value=INSTALLED),
+        patch.object(
+            MODULE, "snapshot_versions", return_value={"amd64": AVAILABLE, "arm64": behind}
+        ),
+    ):
+        assert MODULE.main(["--record", "--root", str(root)]) == 1
+    assert "for arm64 is older than" in capsys.readouterr().err
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_record_refuses_architectures_that_disagree(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One recorded version cannot describe two architectures that differ."""
+    root = checkout(tmp_path)
+    path = root / "docker/base-image-packages.json"
+    before = path.read_text(encoding="utf-8")
+    ahead = {
+        **AVAILABLE,
+        "libc6": "2.41-12+deb13u6",
+        "libc6-dev": "2.41-12+deb13u6",
+    }
+    with (
+        patch.object(MODULE, "image_versions", return_value=INSTALLED),
+        patch.object(
+            MODULE, "snapshot_versions", return_value={"amd64": AVAILABLE, "arm64": ahead}
+        ),
+    ):
+        assert MODULE.main(["--record", "--root", str(root)]) == 1
+    assert "different versions on amd64 and arm64" in capsys.readouterr().err
     assert path.read_text(encoding="utf-8") == before
 
 

@@ -39,9 +39,11 @@ pin takes one command: `python3 scripts/base_image_preflight.py --record` runs
 the pinned image for its `libc6`/`zlib1g` versions, reads the pinned snapshot's
 `Packages` indices for all four packages (every pinned suite, amd64 and arm64,
 checked against the hashes in each `InRelease`), and rewrites the record. It
-needs Docker and network access, refuses a snapshot whose `-dev` package cannot
-satisfy the image, and its diff is reviewed like any other pin change. Without
-`--record` the preflight reads only checked-in files and never builds or fetches.
+needs Docker and network access, checks each architecture on its own, refuses a
+snapshot whose `-dev` package cannot satisfy the image or whose two
+architectures disagree, and its diff is reviewed like any other pin change.
+Without `--record` the preflight reads only checked-in files and never builds or
+fetches.
 
 The native compiler-flags job re-reads the same record inside the pulled image
 with `dpkg-query`, so a record that disagrees with the real image fails there

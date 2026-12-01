@@ -4,7 +4,7 @@
 # mypy: ignore-errors
 # pylint: skip-file
 # fmt: off
-"""Check the CI entry point and CodeQL compatibility before expensive validation."""
+"""Check the CI entry point, CodeQL compatibility and workflow YAML style."""
 
 from __future__ import annotations
 
@@ -118,6 +118,64 @@ def validate_codeql_update_metadata(sources):
         raise ValueError("CodeQL version comments must name the same release")
 
 
+def validate_runcloud_style(filename, source):
+    """Keep one workflow inside the YAML subset the run-cloud config check parses.
+
+    That check rejects four constructs which stay valid YAML: block sequence
+    items written at their key's indentation, scalar values folded across lines,
+    flow collections spread over several lines and YAML anchors/aliases.
+    Enforcing them locally keeps generated workflows parseable without
+    depending on the hosted application.
+    """
+    for event in yaml.parse(source, Loader=yaml.BaseLoader):
+        if getattr(event, "anchor", None):
+            raise ValueError(
+                f"{filename}:{event.start_mark.line + 1}: "
+                "anchors and aliases are rejected by the run-cloud config check"
+            )
+    root = yaml.compose(source, Loader=yaml.BaseLoader)
+    if root is None:
+        return
+    pending = [(root, None)]
+    while pending:
+        node, key = pending.pop()
+        if (
+            isinstance(node, (yaml.SequenceNode, yaml.MappingNode))
+            and node.flow_style
+            and node.start_mark.line != node.end_mark.line
+        ):
+            raise ValueError(
+                f"{filename}:{node.start_mark.line + 1}: flow collections must stay "
+                "on one line"
+            )
+        if isinstance(node, yaml.ScalarNode):
+            # ``|`` and ``>`` blocks are accepted; only a plain or quoted value
+            # that continues on the next line fails the hosted parser.
+            if (
+                node.style in (None, "'", '"')
+                and node.start_mark.line != node.end_mark.line
+            ):
+                raise ValueError(
+                    f"{filename}:{node.end_mark.line + 1}: scalars must stay on one "
+                    "line; use a '|' or '>' block for multi-line values"
+                )
+        elif isinstance(node, yaml.SequenceNode):
+            if (
+                not node.flow_style
+                and key is not None
+                and node.start_mark.column <= key.start_mark.column
+            ):
+                raise ValueError(
+                    f"{filename}:{node.start_mark.line + 1}: block sequence items for "
+                    f"{key.value!r} must be indented under their key"
+                )
+            pending.extend((item, None) for item in node.value)
+        elif isinstance(node, yaml.MappingNode):
+            for key_node, value_node in node.value:
+                pending.append((key_node, None))
+                pending.append((value_node, key_node))
+
+
 def validate_action_reference(filename, reference, pins):
     """Check one external action against immutable and canonical pins."""
     if not reference or reference.startswith("./"):
@@ -151,8 +209,10 @@ def configured_workflow_pins(directory):
     pins = {}
     for section, workflow in (("coverage", "coverage-upload.yml"), ("fuzzing", "fuzz.yml")):
         configuration = policy.get(section)
-        if configuration:
-            reference = configuration["toolkit_ref"]
+        if configuration is not None:
+            if not isinstance(configuration, dict):
+                raise ValueError("Toolkit workflow configuration must be a mapping")
+            reference = configuration.get("toolkit_ref")
             if not isinstance(reference, str) or not re.fullmatch(COMMIT_SHA_PATTERN, reference):
                 raise ValueError("Toolkit workflow pins must be full commit SHAs")
             pins[f"victron-venus/venus-os-ci-toolkit/.github/workflows/{workflow}"] = reference
@@ -425,9 +485,40 @@ def validate_release_channels(policy, workflows):
     if (
         caller.get("uses") != LOCAL_WORKFLOW_PREFIX + name
         or caller.get("needs") != "prepare"
-        or caller.get("with") != {"channel": "${{ needs.prepare.outputs.channel }}"}
+        or caller.get("with") not in (
+            {"channel": "${{ needs.prepare.outputs.channel }}"},
+            {
+                "channel": "${{ needs.prepare.outputs.channel || "
+                "(github.event_name == 'push' && 'beta' || "
+                "github.event_name == 'schedule' && 'nightly' || inputs.channel) }}"
+            },
+        )
     ):
         raise ValueError("Release validation must consume the prepared channel")
+
+
+def validate_automatic_push_admission(policy, workflows):
+    """Keep this release-only exception explicit and reject regeneration drift."""
+    selected = policy.get("change_scope", {}).get("automatic_release_test_paths")
+    for name, workflow in workflows.items():
+        markers = [
+            job_name
+            for job_name, job in workflow.get("jobs", {}).items()
+            for step in job.get("steps", [])
+            if step.get("name") == "Retain test-only push admission"
+        ]
+        if markers and (
+            name != RELEASE_PIPELINE
+            or selected is None
+            or markers != ["prepare"]
+        ):
+            raise ValueError("Unconfigured automatic push admission")
+    if selected is not None:
+        if __package__:
+            from .release_push_scope import validate_workflow  # pylint: disable=import-outside-toplevel
+        else:
+            from release_push_scope import validate_workflow  # pylint: disable=import-outside-toplevel
+        validate_workflow(policy, workflows.get(RELEASE_PIPELINE, {}))
 
 
 def validate(directory: Path, *, actions_only=False) -> None:
@@ -444,9 +535,12 @@ def validate(directory: Path, *, actions_only=False) -> None:
     }
     validate_codeql(workflows)
     validate_codeql_update_metadata(sources)
+    for name, source in sources.items():
+        validate_runcloud_style(name, source)
     validate_generator_pins(directory, workflows)
     if actions_only:
         return
+    validate_automatic_push_admission(policy, workflows)
     visited = validate_graph(workflows, policy["validation_workflows"])
     for filename, workflow in workflows.items():
         if (
@@ -474,4 +568,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--actions-only", action="store_true")
     validate(Path.cwd(), actions_only=parser.parse_args().actions_only)
-    print("CI entry point, timeouts and CodeQL pins are consistent.")
+    print("CI entry point, timeouts, CodeQL pins and workflow YAML style are consistent.")

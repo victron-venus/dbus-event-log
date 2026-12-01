@@ -27,12 +27,12 @@ FALLBACK_RESERVE_SECONDS = 120
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 ATTEMPTS = 3
 APT_HELPER = "/usr/lib/apt/apt-helper"
-SNAPSHOT = "https://snapshot.debian.org/archive/debian/20261012T000000Z/"
+SNAPSHOT = "https://snapshot.debian.org/archive/debian/20261125T000000Z/"
 POOL = "https://deb.debian.org/debian/"
 ARCHIVES = (
     (SNAPSHOT, POOL, "pool/main/", ("trixie", "trixie-updates")),
     (
-        "https://snapshot.debian.org/archive/debian-security/20261012T000000Z/",
+        "https://snapshot.debian.org/archive/debian-security/20261125T000000Z/",
         "https://deb.debian.org/debian-security/",
         "pool/updates/main/",
         ("trixie-security",),

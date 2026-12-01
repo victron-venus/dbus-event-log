@@ -42,7 +42,7 @@ archive (`trixie` and `trixie-updates`) maps only `pool/main/` paths to
 `https://deb.debian.org/debian/`. The configured `debian-security` archive
 (`trixie-security`) maps only `pool/updates/main/` paths to
 `https://deb.debian.org/debian-security/`. Both keep the configured
-`20261012T000000Z` snapshot and `main` component; archive, suite and package-path
+`20261125T000000Z` snapshot and `main` component; archive, suite and package-path
 pairs cannot be mixed. The SHA256 and size come from the authenticated Snapshot
 selection; no current mirror indices or replacement versions are used. Index,
 authentication, integrity and unknown failures stop the build.

@@ -22,4 +22,5 @@ fi
 "$python_bin" -m ruff check .
 "$python_bin" -m ruff format --check .
 "$python_bin" -m mypy .
+"$python_bin" scripts/base_image_preflight.py
 "$python_bin" -m pytest tests/ .github/workflow-tests/ .github/release-tests/ --cov=. --cov-report=xml --cov-report=term-missing --cov-fail-under=80

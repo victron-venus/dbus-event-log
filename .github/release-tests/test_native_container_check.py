@@ -61,9 +61,7 @@ class NativeValidationPlanTests(unittest.TestCase):
         workflow = WORKFLOW.read_text()
         marker = "python3 - <<'PY'\n"
         self.assertEqual(workflow.count(marker), 1)
-        script = re.split(
-            r"^[ \t]*PY[ \t]*$", workflow.split(marker)[1], maxsplit=1, flags=re.M
-        )[0]
+        script = re.split(r"^[ \t]*PY[ \t]*$", workflow.split(marker)[1], maxsplit=1, flags=re.M)[0]
         self.code = textwrap.dedent(script) + "\n"
         self.output = self.root / "step-output"
 

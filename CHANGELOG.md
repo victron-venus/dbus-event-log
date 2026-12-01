@@ -4,6 +4,11 @@
 
 ### Changed
 
+- skip the native adapter tests when the available bash predates 4.2, where
+  `[[ -v NAME ]]` makes `scripts/build-native-container.sh` fail.
+- indent the block sequences in `release-build.yml` and
+  `native-container-check.yml` so the run-cloud YAML subset the toolkit contract
+  now enforces accepts them; the parsed content is unchanged.
 - keep local instruction files out of git.
 - add a navigation index for docs/.
 - add line-ending and language attributes.

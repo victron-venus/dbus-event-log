@@ -15,6 +15,22 @@ REVISION = "a" * 40
 CONFIG_DIGEST = "sha256:" + "b" * 64
 
 
+def adapter_shell_supported() -> bool:
+    """Whether ``build-native-container.sh`` can run under the available bash."""
+    bash = shutil.which("bash")
+    if bash is None:
+        return False
+    probe = subprocess.run([bash, "-c", "[[ -v HOME ]]"], capture_output=True, check=False)
+    return probe.returncode == 0
+
+
+BASH_42_REQUIRED = unittest.skipUnless(
+    adapter_shell_supported(),
+    "scripts/build-native-container.sh needs bash 4.2+ for [[ -v NAME ]]",
+)
+
+
+@BASH_42_REQUIRED
 class NativeContainerAdapterTests(unittest.TestCase):
     """Require one native build, successful smoke tests, and bound evidence."""
 

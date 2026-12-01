@@ -40,6 +40,10 @@ either pin requires updating the record: read the image's versions with
 take the `-dev` versions from the snapshot's signed `Packages` index, then rerun
 the preflight. It reads only checked-in files and never builds or fetches.
 
+The native compiler-flags job re-reads the same record inside the pulled image
+with `dpkg-query`, so a record that disagrees with the real image fails there
+rather than passing every check silently.
+
 The maintainer must review the snapshots and base digest for security updates,
 refresh them when updates are needed, and run the normal dependency/security and
 native build gates. Pinning is a reproducibility input, not a claim that old

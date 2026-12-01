@@ -159,6 +159,20 @@ jobs:
             --mount "type=bind,src=$PWD/docker/debian.sources,dst=/etc/apt/sources.list.d/debian.sources,readonly" \
             "$image" python -B /source/native_apt_fallback.py \
             | tee build-flag-evidence/apt-fallback.log
+      - name: Confirm the recorded base image package versions
+        env:
+          NATIVE_PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$(awk '$1 == "FROM" { print $2 }' Dockerfile)"
+          [[ "$image" =~ ^python:3\.14-slim@sha256:[0-9a-f]{64}$ ]]
+          docker run --rm --init --platform "$NATIVE_PLATFORM" \
+            --security-opt=no-new-privileges \
+            --mount "type=bind,src=$PWD/tests/base_image_packages.py,dst=/source/base_image_packages.py,readonly" \
+            --mount "type=bind,src=$PWD/docker/base-image-packages.json,dst=/source/base-image-packages.json,readonly" \
+            "$image" python -B /source/base_image_packages.py /source/base-image-packages.json \
+            | tee build-flag-evidence/base-image-packages.log
       - name: Upload native flag proof and failure logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

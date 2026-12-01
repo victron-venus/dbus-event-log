@@ -746,7 +746,7 @@ class TestOfficialPoolFallback(unittest.TestCase):
     def test_plan_rejects_untrusted_paths_hashes_architecture_and_duplicates(self) -> None:
         invalid = [
             self.plan.replace("https://snapshot.debian.org", "https://evil.invalid"),
-            self.plan.replace("20261012T", "20261013T"),
+            self.plan.replace("20261125T", "20261126T"),
             self.plan.replace("pool/main/", "dists/main/"),
             self.plan.replace("pool/main/", "pool/main/../"),
             self.plan.replace("pool/main/", "pool/main/%2f"),
@@ -820,7 +820,7 @@ class TestOfficialPoolFallback(unittest.TestCase):
             good.rstrip("\n"),
             good.splitlines()[0],
             good.replace("snapshot.debian.org", "evil.invalid"),
-            good.replace("20261012T", "20261013T"),
+            good.replace("20261125T", "20261126T"),
             good.replace("trixie/main", "bookworm/main"),
             good.replace("amd64", "arm64"),
             good.replace("libcc1-0 amd64 14.2.0-19", "Packages"),
@@ -973,7 +973,7 @@ class TestOfficialPoolFallback(unittest.TestCase):
 class TestConfiguredArchives(unittest.TestCase):
     """The recovery allowlist covers exactly the configured signed archives."""
 
-    SECURITY = "https://snapshot.debian.org/archive/debian-security/20261012T000000Z/"
+    SECURITY = "https://snapshot.debian.org/archive/debian-security/20261125T000000Z/"
     DIGEST = "SHA256:" + hashlib.sha256(b"test").hexdigest()
 
     def test_equivalent_trusted_archive_locations_keep_exact_package_identity(self) -> None:
@@ -1001,7 +1001,7 @@ class TestConfiguredArchives(unittest.TestCase):
         plan = f"'{uri}' {name} 4 {self.DIGEST}\n"
         invalid = [
             alternate.replace("snapshot.debian.org", "evil.invalid"),
-            alternate.replace("20261012T", "20261013T"),
+            alternate.replace("20261125T", "20261126T"),
             alternate.replace("pool/updates/main/", "pool/main/"),
             alternate.replace("u/util-linux/", "other/source/"),
             alternate.replace("u/util-linux/", "u/../util-linux/"),
@@ -1095,7 +1095,7 @@ class TestConfiguredArchives(unittest.TestCase):
             good.replace("/archive/debian-security/", "/archive/other/"),
             good.replace("snapshot.debian.org", "evil.invalid"),
             good.replace("snapshot.debian.org", "snapshot.debian.org:443"),
-            good.replace("20261012T", "20261013T"),
+            good.replace("20261125T", "20261126T"),
             good.replace("trixie-security/main", "trixie-security/non-free"),
         ]
         for output in bad:
@@ -1110,7 +1110,7 @@ class TestConfiguredArchives(unittest.TestCase):
             self.SECURITY.replace("snapshot.debian.org", "evil.invalid")
             + "pool/updates/main/p/probe/"
             + name,
-            self.SECURITY.replace("20261012T", "20261013T") + "pool/updates/main/p/probe/" + name,
+            self.SECURITY.replace("20261125T", "20261126T") + "pool/updates/main/p/probe/" + name,
         ]
         for uri in paths:
             plan = f"'{uri}' {name} 4 {self.DIGEST}\n"

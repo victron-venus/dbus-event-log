@@ -6,7 +6,8 @@
 
 - fail the quality gate before any container build when the digest-pinned base
   image and the pinned Debian snapshots disagree on `libc6`/`libc6-dev` or
-  `zlib1g`/`zlib1g-dev`.
+  `zlib1g`/`zlib1g-dev`; the preflight script and its package record ship in the
+  source distribution with the tests that read them.
 - move the pinned venus-os-ci-toolkit revision to `688ee41`, which renders the
   release engine and the consolidated release tests again; the split
   `test_release_read_safety.py` and `test_release_response_framing.py` copies are

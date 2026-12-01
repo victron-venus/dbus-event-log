@@ -4,6 +4,11 @@
 
 ### Changed
 
+- move the pinned venus-os-ci-toolkit revision to `688ee41`, which renders the
+  release engine and the consolidated release tests again; the split
+  `test_release_read_safety.py` and `test_release_response_framing.py` copies are
+  dropped because every case they hold now lives in the rendered
+  `test_release_control.py`.
 - skip the native adapter tests when the available bash predates 4.2, where
   `[[ -v NAME ]]` makes `scripts/build-native-container.sh` fail.
 - indent the block sequences in `release-build.yml` and

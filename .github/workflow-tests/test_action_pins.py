@@ -20,6 +20,21 @@ MARKER = (
 )
 
 
+class IndentedDumper(yaml.SafeDumper):
+    """Write fixtures in the block-sequence style the contracts require."""
+
+    def increase_indent(self, flow=False, indentless=False):
+        return super().increase_indent(flow, False)
+
+
+IndentedDumper.add_representer(
+    str,
+    lambda dumper, value: dumper.represent_scalar(
+        "tag:yaml.org,2002:str", value, style="|" if "\n" in value else None
+    ),
+)
+
+
 class ActionPinsTests(unittest.TestCase):
     """Reject mutable action references using real repository workflow fixtures."""
 
@@ -47,7 +62,9 @@ class ActionPinsTests(unittest.TestCase):
                 if "uses" in step
             )
             step["uses"] = reference
-        path.write_text(MARKER + yaml.safe_dump(workflow))
+        path.write_text(
+            MARKER + yaml.dump(workflow, Dumper=IndentedDumper, sort_keys=False, width=100000)
+        )
 
     def test_actual_workflows_pass_without_optional_manifest(self):
         self.assertFalse((self.root / ".github/action-pins.json").exists())

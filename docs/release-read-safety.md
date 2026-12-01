@@ -13,23 +13,22 @@ accepted evidence are not rewritten.
 ## Verify or regenerate
 
 The required release-tooling CI checks discover every
-`test_*.py` file in `.github/release-tests`. The project-owned
-`test_release_read_safety.py` covers transport denials, rejected write
-methods on the attempt route, timestamp validation and the actual release gate.
-`test_release_response_framing.py` covers partial headers, payload text and
-bounded parsing. Keep both files when regenerating release tooling:
-restoring the older engine must fail these tests. The existing release-contract
-suite must also remain: `test_writes_are_not_replayed` in
-`test_release_control.py` protects single-attempt write behavior.
+`test_*.py` file in `.github/release-tests`. The transport denials, rejected
+write methods on the attempt route, timestamp validation, release gate, partial
+headers, payload text and bounded parsing cases now live in the rendered
+`test_release_control.py`, which the pinned toolkit revision writes; the split
+`test_release_read_safety.py` and `test_release_response_framing.py` copies were
+dropped when the pin moved, because every case they held is in that suite.
+`test_writes_are_not_replayed` protects single-attempt write behavior.
 
 ```sh
 python3 -m unittest discover -s .github/release-tests -p 'test_*.py' -v
 python3 scripts/version_plan.py check-base
 ```
 
-The shared installer writes its known outputs and does not remove these extra
-test files. Regeneration from an older toolkit can overwrite the backport, but
-the retained tests prevent that regression from passing the required CI gate.
+The shared installer writes its known outputs and does not remove extra files;
+the split copies are gone from the tree, so regeneration from an older toolkit
+recreates the consolidated suite and cannot silently drop those cases.
 For a repeated partial backport, apply the linked engine fixes, including
 the response-header refinement, together. Retain the focused tests and their receipt-fixture updates, and review exact
 input/output hashes. A future full toolkit refresh must update its complete

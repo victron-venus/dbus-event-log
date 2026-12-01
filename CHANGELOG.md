@@ -9,6 +9,8 @@
   `test_release_read_safety.py` and `test_release_response_framing.py` copies are
   dropped because every case they hold now lives in the rendered
   `test_release_control.py`.
+- run the CI, repeated-container and release-build jobs on Python 3.12, which
+  the rendered release process runner requires.
 - skip the native adapter tests when the available bash predates 4.2, where
   `[[ -v NAME ]]` makes `scripts/build-native-container.sh` fail.
 - indent the block sequences in `release-build.yml` and

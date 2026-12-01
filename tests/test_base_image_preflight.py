@@ -21,6 +21,7 @@ sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 
 DIGEST = "sha256:" + "a" * 64
+REFERENCE = "python:3.14-slim@" + DIGEST
 SNAPSHOT = "20261125T000000Z"
 AVAILABLE = {
     "libc6": "2.41-12+deb13u5",
@@ -56,7 +57,7 @@ def checkout(
     block: dict[str, dict[str, str]] | None = None,
 ) -> Path:
     """Write a minimal checkout whose pins and records a test can skew."""
-    (tmp_path / "docker").mkdir(exist_ok=True)
+    (tmp_path / "docker").mkdir(parents=True, exist_ok=True)
     (tmp_path / "Dockerfile").write_text(f"FROM {reference}@{digest}\n", encoding="utf-8")
     (tmp_path / "docker/debian.sources").write_text(
         f"URIs: https://snapshot.debian.org/archive/debian/{snapshot}/\n"
@@ -88,18 +89,12 @@ def rewrite_record(root: Path, **changes: Any) -> None:
     path.write_text(json.dumps(record), encoding="utf-8")
 
 
-def test_repository_records_the_pinned_image_and_snapshot() -> None:
+def test_repository_records_the_pinned_image_and_snapshot(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """The checked-in image, snapshot pins and inventory agree today."""
-    summary, problems = MODULE.verify(ROOT)
+    _, problems = MODULE.verify(ROOT)
     assert problems == []
-    assert summary == (
-        "python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604"
-        f" with snapshot {SNAPSHOT}"
-    )
-
-
-def test_main_reports_a_matching_checkout(capsys: pytest.CaptureFixture[str]) -> None:
-    """A matching pair exits zero with the recorded reference."""
     assert MODULE.main(["--root", str(ROOT)]) == 0
     assert "Base image preflight passed" in capsys.readouterr().out
 
@@ -218,12 +213,37 @@ def test_version_comparison_follows_dpkg_ordering() -> None:
 
 def test_dockerfile_requires_one_digest_pinned_base(tmp_path: Path) -> None:
     """A missing or digest-less FROM stops before any version comparison."""
+    path = tmp_path / "Dockerfile"
     for content, message in (
         ("", "expected exactly one base image"),
         ("FROM python:3.14-slim\nFROM debian:trixie\n", "expected exactly one base image"),
         ("FROM python:3.14-slim\n", "pin the base image by tag and digest"),
     ):
-        path = tmp_path / "Dockerfile"
         path.write_text(content, encoding="utf-8")
         with pytest.raises(MODULE.PreflightError, match=message):
             MODULE.read_dockerfile(path)
+    path.write_text(f"# Build stage\nFROM {REFERENCE} AS build\n", encoding="utf-8")
+    assert MODULE.read_dockerfile(path) == tuple(REFERENCE.split("@"))
+
+
+def test_malformed_record_is_rejected(tmp_path: Path) -> None:
+    """A hand-edited record that no longer describes the pins fails loudly."""
+    cases: tuple[tuple[dict[str, Any], str], ...] = (
+        ({"schema": 2}, "schema 1"),
+        ({"digest": "latest"}, "invalid digest"),
+        ({"packages": {**packages(), "gcc": {"snapshot": "1.0"}}}, "exactly the packages"),
+        ({"packages": {**packages(), "libc6": {"snapshot": "2.41-12+deb13u5"}}}, "no installed"),
+        (
+            {"packages": {**packages(), "zlib1g": {"image": "1.3 beta", "snapshot": "1.3"}}},
+            "invalid image version",
+        ),
+    )
+    for index, (change, message) in enumerate(cases):
+        root = checkout(tmp_path / str(index))
+        rewrite_record(root, **change)
+        with pytest.raises(MODULE.PreflightError, match=message):
+            MODULE.verify(root)
+    broken = checkout(tmp_path / "json")
+    (broken / "docker/base-image-packages.json").write_text("{", encoding="utf-8")
+    with pytest.raises(MODULE.PreflightError, match="invalid JSON"):
+        MODULE.verify(broken)

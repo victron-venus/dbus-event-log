@@ -25,7 +25,9 @@ SNAPSHOT_URL = re.compile(
     r"snapshot\.debian\.org/archive/(debian|debian-security)/([0-9]{8}T[0-9]{6}Z)/"
 )
 VERSION = re.compile(r"[0-9][A-Za-z0-9.+~:-]*")
-FROM = re.compile(r"FROM\s+([^\s@]+)@(sha256:[0-9a-f]{64})", re.IGNORECASE)
+FROM = re.compile(
+    r"FROM\s+([^\s@]+)@(sha256:[0-9a-f]{64})(?:\s+AS\s+\w+)?", re.IGNORECASE
+)
 
 
 class PreflightError(ValueError):
@@ -57,21 +59,19 @@ def read_text(path: Path) -> str:
 
 def read_dockerfile(path: Path) -> tuple[str, str]:
     """Return the single digest-pinned base image reference and its digest."""
-    bases = [
+    statements = [
         line
         for line in (part.strip() for part in read_text(path).splitlines())
-        if line
-        and not line.startswith("#")
-        and re.match(r"from\b", line, re.IGNORECASE)
+        if line and line.split(None, 1)[0].upper() == "FROM"
     ]
-    if len(bases) != 1:
+    if len(statements) != 1:
         raise PreflightError(
-            f"{path}: expected exactly one base image, found {len(bases)}"
+            f"{path}: expected exactly one base image, found {len(statements)}"
         )
-    match = FROM.fullmatch(bases[0])
+    match = FROM.fullmatch(statements[0])
     if match is None:
         raise PreflightError(
-            f"{path}: pin the base image by tag and digest: {bases[0]}"
+            f"{path}: pin the base image by tag and digest: {statements[0]}"
         )
     return match.group(1), match.group(2)
 

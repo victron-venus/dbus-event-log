@@ -26,21 +26,19 @@ This avoids the affected internal retry path described in
 every out-of-memory build has that cause. No package checks or snapshot pins are
 relaxed. A changed recipe still requires the cold-build acceptance below.
 
-`scripts/base_image_preflight.py` runs first in the quality gate, before any
-container build, and fails when the digest-pinned image and the pinned snapshots
-cannot be installed together. It compares `docker/base-image-packages.json`,
-which records the image's installed `libc6` and `zlib1g` versions with the
-snapshot's `libc6-dev` and `zlib1g-dev` versions, against the Dockerfile `FROM`
-line and the timestamps in `docker/debian.sources` and
-`docker/install-system-deps.py`. `libc6-dev` and `zlib1g-dev` depend on their
-runtime package at exactly the same version, so a snapshot whose `-dev` package
-is older than the image's runtime package stops the gate with the APT conflict
-instead of a failed image build. Any base-image digest or snapshot refresh
-requires updating that record: read the image's versions with
-`docker run --rm <image> dpkg-query -W -f='${Package} ${Version}\n' libc6 zlib1g`
-and the snapshot's `libc6-dev`/`zlib1g-dev` versions from its signed
-`dists/trixie/main/binary-amd64/Packages` index, then rerun the preflight. The
-check reads only checked-in files; it never builds, pulls or fetches anything.
+`scripts/base_image_preflight.py` runs in the quality gate ahead of the
+container jobs and fails when the digest-pinned image and the pinned snapshots
+cannot be installed together. `docker/base-image-packages.json` records the
+image's installed `libc6`/`zlib1g` versions and the snapshot's
+`libc6-dev`/`zlib1g-dev` versions; the check compares that record with the
+Dockerfile `FROM` line and the timestamps in `docker/debian.sources` and
+`docker/install-system-deps.py`. Because each `-dev` package depends on its
+runtime package at exactly one version, a snapshot older than the image stops
+the gate with the APT conflict instead of a failed image build. Refreshing
+either pin requires updating the record: read the image's versions with
+`docker run --rm <image> dpkg-query -W -f='${Package} ${Version}\n' libc6 zlib1g`,
+take the `-dev` versions from the snapshot's signed `Packages` index, then rerun
+the preflight. It reads only checked-in files and never builds or fetches.
 
 The maintainer must review the snapshots and base digest for security updates,
 refresh them when updates are needed, and run the normal dependency/security and

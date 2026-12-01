@@ -18,7 +18,9 @@ write methods on the attempt route, timestamp validation, release gate, partial
 headers, payload text and bounded parsing cases now live in the rendered
 `test_release_control.py`, which the pinned toolkit revision writes; the split
 `test_release_read_safety.py` and `test_release_response_framing.py` copies were
-dropped when the pin moved, because every case they held is in that suite.
+dropped when the pin moved, because every case they held is in that suite,
+except the gate-level check that a cloned validation job cannot satisfy
+`release_gate_ready`, which stays in `test_release_gate_integration.py`.
 `test_writes_are_not_replayed` protects single-attempt write behavior.
 
 ```sh

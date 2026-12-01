@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,7 +26,7 @@ class NativeValidationPlanTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         (self.root / "scripts").mkdir()
-        for name in ("version_plan.py", "release_control.py"):
+        for name in ("version_plan.py", "release_control.py", "async_process.py"):
             shutil.copyfile(ROOT / "scripts" / name, self.root / "scripts" / name)
         self.policy = {
             "repository": "example/native-check",
@@ -60,7 +61,8 @@ class NativeValidationPlanTests(unittest.TestCase):
         workflow = WORKFLOW.read_text()
         marker = "python3 - <<'PY'\n"
         self.assertEqual(workflow.count(marker), 1)
-        self.code = textwrap.dedent(workflow.split(marker)[1].split("\n        PY")[0])
+        script = re.split(r"^[ \t]*PY[ \t]*$", workflow.split(marker)[1], maxsplit=1, flags=re.M)[0]
+        self.code = textwrap.dedent(script) + "\n"
         self.output = self.root / "step-output"
 
     def git(self, *arguments):

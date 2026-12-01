@@ -5,6 +5,7 @@ include scripts/release_provenance.py
 include scripts/merge_oci_archives.py
 include scripts/version_plan.py
 include scripts/release_control.py
+include scripts/async_process.py
 include scripts/cerbo-manual.sh
 recursive-include docker *.py *.sources
 include requirements*.txt

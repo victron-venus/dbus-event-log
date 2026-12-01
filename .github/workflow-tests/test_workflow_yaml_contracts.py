@@ -39,6 +39,59 @@ class WorkflowYAMLTests(unittest.TestCase):
         result = yaml.load("on: push\nvalue: true\n", Loader=CONTRACTS.UniqueKeyLoader)  # nosec B506 - BaseLoader subclass, no object construction
         self.assertEqual(result, {"on": "push", "value": "true"})
 
+    def test_runcloud_style_keeps_block_sequences_indented(self):
+        with self.assertRaisesRegex(ValueError, "indented under their key"):
+            CONTRACTS.validate_runcloud_style(
+                "quality-gate.yml", "jobs:\n  build:\n    steps:\n    - run: true\n"
+            )
+        CONTRACTS.validate_runcloud_style(
+            "quality-gate.yml", "jobs:\n  build:\n    steps:\n      - run: true\n"
+        )
+        CONTRACTS.validate_runcloud_style("quality-gate.yml", "jobs: {}\n")
+
+    def test_runcloud_style_rejects_scalars_folded_across_lines(self):
+        for source in (
+            "name: one\n  two\n",
+            "name: 'one\n  two'\n",
+            'name: "one\n  two"\n',
+        ):
+            with (
+                self.subTest(source=source),
+                self.assertRaisesRegex(ValueError, r"use a '\|' or '>' block"),
+            ):
+                CONTRACTS.validate_runcloud_style("quality-gate.yml", source)
+        for allowed in ("name: |\n  one\n  two\n", "name: >-\n  one\n  two\n"):
+            with self.subTest(allowed=allowed):
+                CONTRACTS.validate_runcloud_style("quality-gate.yml", allowed)
+
+    def test_runcloud_style_rejects_multiline_flow_collections(self):
+        for source in (
+            "with: {one: 1,\n  two: 2}\n",
+            "paths: [one,\n  two]\n",
+        ):
+            with self.subTest(source=source), self.assertRaisesRegex(
+                ValueError, "flow collections"
+            ):
+                CONTRACTS.validate_runcloud_style("quality-gate.yml", source)
+        for allowed in ("with: {one: 1, two: 2}\n", "paths: [one, two]\n"):
+            with self.subTest(allowed=allowed):
+                CONTRACTS.validate_runcloud_style("quality-gate.yml", allowed)
+
+    def test_runcloud_style_rejects_anchors_and_aliases(self):
+        for source in (
+            "first: &shared\n  run: true\nsecond: *shared\n",
+            "first: &shared\n  run: true\n",
+        ):
+            with self.subTest(source=source), self.assertRaisesRegex(
+                ValueError, "anchors and aliases"
+            ):
+                CONTRACTS.validate_runcloud_style("quality-gate.yml", source)
+
+    def test_repository_workflows_keep_the_runcloud_subset(self):
+        for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            with self.subTest(workflow=path.name):
+                CONTRACTS.validate_runcloud_style(path.name, path.read_text())
+
     def test_release_gate_cannot_ignore_job_or_command_failure(self):
         source = """name: CI gate
 if: ${{ always() }}
@@ -211,6 +264,26 @@ steps:
                 policy.write_text(json.dumps({"fuzzing": {"toolkit_ref": reference}}))
                 with self.subTest(policy_reference=reference), self.assertRaises(ValueError):
                     CONTRACTS.generator_pins(root)
+
+    def test_fuzz_configuration_may_be_absent_or_null(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            CONTRACTS.validate_fuzz_pins(root, {})
+            for policy in ({}, {"fuzzing": None}):
+                (root / ".release-policy.json").write_text(json.dumps(policy))
+                with self.subTest(policy=policy):
+                    CONTRACTS.validate_fuzz_pins(root, {})
+
+    def test_declared_fuzz_configuration_requires_mapping_and_sha(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for configuration in ({}, {"enabled": True}, [], "", False, 0, "enabled",
+                                  {"toolkit_ref": None}, {"toolkit_ref": 42},
+                                  {"toolkit_ref": "main"}, {"toolkit_ref": "a" * 39},
+                                  {"toolkit_ref": "A" * 40}):
+                (root / ".release-policy.json").write_text(json.dumps({"fuzzing": configuration}))
+                with self.subTest(configuration=configuration), self.assertRaises(ValueError):
+                    CONTRACTS.validate_fuzz_pins(root, {})
 
     def test_consumer_fuzz_pins_agree_without_generator_manifest(self):
         action = "victron-venus/venus-os-ci-toolkit/.github/workflows/fuzz.yml"

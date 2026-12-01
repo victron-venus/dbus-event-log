@@ -26,6 +26,30 @@ This avoids the affected internal retry path described in
 every out-of-memory build has that cause. No package checks or snapshot pins are
 relaxed. A changed recipe still requires the cold-build acceptance below.
 
+`scripts/base_image_preflight.py` runs in the quality gate ahead of the
+container jobs and fails when the digest-pinned image and the pinned snapshots
+cannot be installed together. `docker/base-image-packages.json` records the
+image's installed `libc6`/`zlib1g` versions and the snapshot's
+`libc6-dev`/`zlib1g-dev` versions; the check compares that record with the
+Dockerfile `FROM` line and the timestamps in `docker/debian.sources` and
+`docker/install-system-deps.py`. Because each `-dev` package depends on its
+runtime package at exactly one version, a snapshot older than the image stops
+the gate with the APT conflict instead of a failed image build. Refreshing either
+pin takes one command: `python3 scripts/base_image_preflight.py --record` runs
+the pinned image variants for their `libc6`/`zlib1g` versions, reads the pinned
+snapshot's `Packages` indices for all four packages (every pinned suite, amd64
+and arm64, checked against the hashes in each `InRelease`), and rewrites the
+record. It needs Docker and network access, checks each architecture on its own,
+refuses a snapshot whose `-dev` package cannot satisfy that architecture's image
+or whose amd64 and arm64 versions disagree, and its diff is reviewed like any
+other pin change.
+Without `--record` the preflight reads only checked-in files and never builds or
+fetches.
+
+The native compiler-flags job re-reads the same record inside the pulled image
+with `dpkg-query`, so a record that disagrees with the real image fails there
+rather than passing every check silently.
+
 The maintainer must review the snapshots and base digest for security updates,
 refresh them when updates are needed, and run the normal dependency/security and
 native build gates. Pinning is a reproducibility input, not a claim that old

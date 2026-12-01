@@ -1,5 +1,6 @@
 recursive-include tests *.py
 include scripts/validate_scorecard_json.py
+include scripts/base_image_preflight.py
 include scripts/check_container_repeatability.py
 include scripts/release_provenance.py
 include scripts/merge_oci_archives.py
@@ -7,7 +8,7 @@ include scripts/version_plan.py
 include scripts/release_control.py
 include scripts/async_process.py
 include scripts/cerbo-manual.sh
-recursive-include docker *.py *.sources
+recursive-include docker *.py *.sources *.json
 include requirements*.txt
 include docker-compose.yml
 include Dockerfile

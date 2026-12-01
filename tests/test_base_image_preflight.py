@@ -383,6 +383,33 @@ def test_record_refuses_architectures_that_disagree(
     assert path.read_text(encoding="utf-8") == before
 
 
+def test_record_refuses_image_variants_that_disagree(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One recorded image version cannot describe two differing image variants."""
+    root = checkout(tmp_path)
+    path = root / "docker/base-image-packages.json"
+    before = path.read_text(encoding="utf-8")
+    behind = {**INSTALLED, "libc6": "2.41-12+deb13u4"}
+    with (
+        patch.object(
+            MODULE,
+            "image_versions",
+            side_effect=lambda reference, architecture: (
+                INSTALLED if architecture == "amd64" else behind
+            ),
+        ),
+        patch.object(
+            MODULE, "snapshot_versions", return_value={"amd64": AVAILABLE, "arm64": AVAILABLE}
+        ),
+    ):
+        assert MODULE.main(["--record", "--root", str(root)]) == 1
+    assert "libc6 2.41-12+deb13u5 installed on amd64 but 2.41-12+deb13u4 on arm64" in (
+        capsys.readouterr().err
+    )
+    assert path.read_text(encoding="utf-8") == before
+
+
 def test_highest_version_follows_dpkg_ordering(capsys: pytest.CaptureFixture[str]) -> None:
     """The recorded version is the one APT installs, not the string maximum."""
     found = {
@@ -427,16 +454,24 @@ def test_index_is_checked_against_the_snapshot_release() -> None:
         MODULE.index_versions(ARCHIVE, "trixie", "main", "arm64")
 
 
-def test_image_versions_uses_one_container_run() -> None:
-    """Only the pinned digest is executed, and failures name the docker error."""
+def test_image_versions_runs_the_pinned_platform_once() -> None:
+    """Each architecture's variant is executed once, and failures name the error."""
     output = types.SimpleNamespace(
         returncode=0, stdout="libc6 2.41-12+deb13u5\nzlib1g 1:1.3.dfsg+really1.3.1-1+deb13u1\n"
     )
     with patch.object(MODULE.subprocess, "run", return_value=output) as run:
-        assert MODULE.image_versions(REFERENCE) == INSTALLED
+        assert MODULE.image_versions(REFERENCE, "arm64") == INSTALLED
     command = run.call_args.args[0]
-    assert command[:5] == ["docker", "run", "--rm", "--pull=missing", REFERENCE]
-    assert command[6:] == [
+    assert command[:7] == [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=missing",
+        "--platform",
+        "linux/arm64",
+        REFERENCE,
+    ]
+    assert command[8:] == [
         "-W",
         "-f=${Package} ${Version}\n",
         "libc6",
@@ -447,12 +482,12 @@ def test_image_versions_uses_one_container_run() -> None:
         patch.object(MODULE.subprocess, "run", return_value=refused),
         pytest.raises(MODULE.PreflightError, match="daemon is not running"),
     ):
-        MODULE.image_versions(REFERENCE)
+        MODULE.image_versions(REFERENCE, "amd64")
     with (
         patch.object(MODULE.subprocess, "run", side_effect=FileNotFoundError("docker")),
         pytest.raises(MODULE.PreflightError, match="cannot run docker"),
     ):
-        MODULE.image_versions(REFERENCE)
+        MODULE.image_versions(REFERENCE, "amd64")
 
 
 def test_checked_in_record_is_what_record_renders() -> None:

@@ -410,14 +410,16 @@ def snapshot_versions(archives: Archives, snapshot: str) -> dict[str, dict[str, 
     }
 
 
-def image_versions(reference: str) -> dict[str, str]:
-    """Read the pinned image's installed versions by running it once."""
+def image_versions(reference: str, architecture: str) -> dict[str, str]:
+    """Read one pinned image variant's installed versions by running it once."""
     runtimes = [runtime for runtime, _ in PAIRS]
     command = [
         "docker",
         "run",
         "--rm",
         "--pull=missing",
+        "--platform",
+        f"linux/{architecture}",
         reference,
         "dpkg-query",
         "-W",
@@ -430,7 +432,9 @@ def image_versions(reference: str) -> dict[str, str]:
         raise PreflightError(f"cannot run docker: {error}") from error
     if result.returncode:
         detail = result.stderr.strip() or f"docker exited with {result.returncode}"
-        raise PreflightError(f"cannot read {reference} package versions: {detail}")
+        raise PreflightError(
+            f"cannot read {reference} package versions for {architecture}: {detail}"
+        )
     versions = {
         name: version
         for name, _, version in (
@@ -439,7 +443,9 @@ def image_versions(reference: str) -> dict[str, str]:
     }
     missing = [runtime for runtime in runtimes if runtime not in versions]
     if missing:
-        raise PreflightError(f"{reference} does not install {missing}")
+        raise PreflightError(
+            f"{reference} does not install {missing} on {architecture}"
+        )
     return versions
 
 
@@ -472,13 +478,24 @@ def record(root: Path) -> None:
     image, digest = read_dockerfile(root / DOCKERFILE)
     snapshot = read_snapshot(root / SOURCES, root / INSTALLER)
     archives = read_archives(root / SOURCES)
-    installed = image_versions(f"{image}@{digest}")
+    installed = {
+        architecture: image_versions(f"{image}@{digest}", architecture)
+        for architecture in ARCHITECTURES
+    }
+    chosen_installed = installed[ARCHITECTURES[0]]
     offered = snapshot_versions(archives, snapshot)
     chosen = offered[ARCHITECTURES[0]]
     problems = [
         f"{architecture}: {problem}"
         for architecture, available in offered.items()
-        for problem in skew(available, installed, snapshot)
+        for problem in skew(available, installed[architecture], snapshot)
+    ]
+    problems += [
+        f"{name} {chosen_installed[name]} installed on {ARCHITECTURES[0]} but "
+        f"{available[name]} on {architecture}"
+        for architecture, available in installed.items()
+        for name in sorted(chosen_installed)
+        if available[name] != chosen_installed[name]
     ]
     problems += [
         f"{name} {chosen[name]} on {ARCHITECTURES[0]} but {available[name]} "
@@ -492,7 +509,7 @@ def record(root: Path) -> None:
             f"cannot record {image}@{digest} with snapshot {snapshot}: "
             + "; ".join(problems)
         )
-    document = build_record(image, digest, snapshot, installed, chosen)
+    document = build_record(image, digest, snapshot, chosen_installed, chosen)
     (root / INVENTORY).write_text(
         json.dumps(document, indent=2) + "\n", encoding="utf-8"
     )

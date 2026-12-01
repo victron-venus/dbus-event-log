@@ -36,12 +36,13 @@ Dockerfile `FROM` line and the timestamps in `docker/debian.sources` and
 runtime package at exactly one version, a snapshot older than the image stops
 the gate with the APT conflict instead of a failed image build. Refreshing either
 pin takes one command: `python3 scripts/base_image_preflight.py --record` runs
-the pinned image for its `libc6`/`zlib1g` versions, reads the pinned snapshot's
-`Packages` indices for all four packages (every pinned suite, amd64 and arm64,
-checked against the hashes in each `InRelease`), and rewrites the record. It
-needs Docker and network access, checks each architecture on its own, refuses a
-snapshot whose `-dev` package cannot satisfy the image or whose two
-architectures disagree, and its diff is reviewed like any other pin change.
+the pinned image variants for their `libc6`/`zlib1g` versions, reads the pinned
+snapshot's `Packages` indices for all four packages (every pinned suite, amd64
+and arm64, checked against the hashes in each `InRelease`), and rewrites the
+record. It needs Docker and network access, checks each architecture on its own,
+refuses a snapshot whose `-dev` package cannot satisfy that architecture's image
+or whose amd64 and arm64 versions disagree, and its diff is reviewed like any
+other pin change.
 Without `--record` the preflight reads only checked-in files and never builds or
 fetches.
 

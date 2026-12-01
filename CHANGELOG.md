@@ -4,6 +4,9 @@
 
 ### Changed
 
+- indent the block sequences in `release-build.yml` and
+  `native-container-check.yml` so the run-cloud YAML subset the toolkit contract
+  now enforces accepts them; the parsed content is unchanged.
 - keep local instruction files out of git.
 - add a navigation index for docs/.
 - add line-ending and language attributes.

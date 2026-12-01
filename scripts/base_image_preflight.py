@@ -240,6 +240,27 @@ def compare_versions(left: str, right: str) -> int:
     )
 
 
+def skew(
+    available: dict[str, str], installed: dict[str, str], snapshot: str
+) -> list[str]:
+    """Return every way these snapshot versions cannot install beside this image."""
+    problems: list[str] = []
+    for runtime, development in PAIRS:
+        offered = available[development]
+        if offered != available[runtime]:
+            problems.append(
+                f"{development} {offered} in snapshot {snapshot} depends on "
+                f"{runtime} (= {offered}) but the snapshot offers {available[runtime]}"
+            )
+        elif compare_versions(offered, installed[runtime]) < 0:
+            problems.append(
+                f"{development} {offered} depends on {runtime} (= {offered}) but the base "
+                f"image installs {runtime} {installed[runtime]}, which APT cannot downgrade; "
+                "refresh the snapshot pins or the base image"
+            )
+    return problems
+
+
 def verify(root: Path) -> tuple[str, list[str]]:
     """Compare the base image, the snapshot pins and their recorded versions."""
     image, digest = read_dockerfile(root / DOCKERFILE)
@@ -264,23 +285,7 @@ def verify(root: Path) -> tuple[str, list[str]]:
         )
     if problems:
         return summary, problems
-    for runtime, development in PAIRS:
-        available = record.available[development]
-        matching = record.available[runtime]
-        if available != matching:
-            problems.append(
-                f"{development} {available} in snapshot {snapshot} depends on "
-                f"{runtime} (= {available}) but the snapshot offers {matching}"
-            )
-            continue
-        installed = record.installed[runtime]
-        if compare_versions(available, installed) < 0:
-            problems.append(
-                f"{development} {available} depends on {runtime} (= {available}) but the base "
-                f"image installs {runtime} {installed}, which APT cannot downgrade; refresh "
-                "the snapshot pins or the base image"
-            )
-    return summary, problems
+    return summary, skew(record.available, record.installed, snapshot)
 
 
 def read_archives(sources: Path) -> Archives:
@@ -462,45 +467,35 @@ def build_record(
     }
 
 
-def record(root: Path) -> str:
+def record(root: Path) -> None:
     """Rewrite the record from the pinned image and the pinned snapshot indices."""
     image, digest = read_dockerfile(root / DOCKERFILE)
     snapshot = read_snapshot(root / SOURCES, root / INSTALLER)
     archives = read_archives(root / SOURCES)
     installed = image_versions(f"{image}@{digest}")
     offered = snapshot_versions(archives, snapshot)
-    for architecture, available in offered.items():
-        for runtime, development in PAIRS:
-            if available[development] != available[runtime]:
-                raise PreflightError(
-                    f"{development} {available[development]} in snapshot {snapshot} for "
-                    f"{architecture} depends on {runtime} (= {available[development]}) but "
-                    f"the snapshot offers {available[runtime]}; pick another snapshot"
-                )
-            if compare_versions(available[runtime], installed[runtime]) < 0:
-                raise PreflightError(
-                    f"{development} {available[runtime]} in snapshot {snapshot} for "
-                    f"{architecture} is older than {runtime} {installed[runtime]} in "
-                    f"{image}@{digest}; pick a newer snapshot or base image"
-                )
-    available = offered[ARCHITECTURES[0]]
-    for architecture in ARCHITECTURES[1:]:
-        disagreements = [
-            f"{name} {available[name]} but {offered[architecture][name]}"
-            for name in available
-            if offered[architecture][name] != available[name]
-        ]
-        if disagreements:
-            raise PreflightError(
-                f"snapshot {snapshot} offers different versions on {ARCHITECTURES[0]} and "
-                f"{architecture} ({'; '.join(disagreements)}); pick a snapshot that offers "
-                "one version of each package for both"
-            )
-    document = build_record(image, digest, snapshot, installed, available)
+    chosen = offered[ARCHITECTURES[0]]
+    problems = [
+        f"{architecture}: {problem}"
+        for architecture, available in offered.items()
+        for problem in skew(available, installed, snapshot)
+    ]
+    problems += [
+        f"{name} {chosen[name]} on {ARCHITECTURES[0]} but {available[name]} "
+        f"on {architecture}"
+        for architecture, available in offered.items()
+        for name in sorted(chosen)
+        if available[name] != chosen[name]
+    ]
+    if problems:
+        raise PreflightError(
+            f"cannot record {image}@{digest} with snapshot {snapshot}: "
+            + "; ".join(problems)
+        )
+    document = build_record(image, digest, snapshot, installed, chosen)
     (root / INVENTORY).write_text(
         json.dumps(document, indent=2) + "\n", encoding="utf-8"
     )
-    return Inventory(image, digest, snapshot, installed, available).reference()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -516,15 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     label = "Base image record" if arguments.record else "Base image preflight"
     try:
         if arguments.record:
-            summary = record(arguments.root)
-            problems = verify(arguments.root)[1]
-            if problems:
-                print(f"{label} failed:", file=sys.stderr)
-                for problem in problems:
-                    print(f"- {problem}", file=sys.stderr)
-                return 1
-            print(f"Recorded {summary}")
-            return 0
+            record(arguments.root)
         summary, problems = verify(arguments.root)
     except PreflightError as error:
         print(f"{label} failed: {error}", file=sys.stderr)
@@ -534,7 +521,10 @@ def main(argv: list[str] | None = None) -> int:
         for problem in problems:
             print(f"- {problem}", file=sys.stderr)
         return 1
-    print(f"Base image preflight passed: {summary}")
+    if arguments.record:
+        print(f"Recorded {summary}")
+    else:
+        print(f"Base image preflight passed: {summary}")
     return 0
 
 

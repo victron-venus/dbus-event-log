@@ -310,7 +310,9 @@ def test_record_refuses_a_snapshot_older_than_the_image(
         patch.object(MODULE, "snapshot_versions", return_value={"amd64": stale, "arm64": stale}),
     ):
         assert MODULE.main(["--record", "--root", str(root)]) == 1
-    assert "is older than" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "libc6-dev 2.41-12+deb13u4 depends on libc6" in error
+    assert "cannot downgrade" in error
     assert path.read_text(encoding="utf-8") == before
 
 
@@ -350,7 +352,9 @@ def test_record_validates_each_architecture_separately(
         ),
     ):
         assert MODULE.main(["--record", "--root", str(root)]) == 1
-    assert "for arm64 is older than" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "arm64: libc6-dev 2.41-12+deb13u4" in error
+    assert "amd64:" not in error
     assert path.read_text(encoding="utf-8") == before
 
 
@@ -373,7 +377,9 @@ def test_record_refuses_architectures_that_disagree(
         ),
     ):
         assert MODULE.main(["--record", "--root", str(root)]) == 1
-    assert "different versions on amd64 and arm64" in capsys.readouterr().err
+    assert "libc6 2.41-12+deb13u5 on amd64 but 2.41-12+deb13u6 on arm64" in (
+        capsys.readouterr().err
+    )
     assert path.read_text(encoding="utf-8") == before
 
 

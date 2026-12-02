@@ -4,6 +4,10 @@
 
 ### Changed
 
+- fail the pull-request gate when the pinned `ossf/scorecard-action` release is
+  not the Scorecard release the completeness guard expects, so an automatic
+  action bump cannot reach `main` before the guard and its fixture are
+  revalidated against the release the action bundles.
 - revalidate the Scorecard completeness contract for `ossf/scorecard-action`
   v2.6.0, which reports Scorecard v5.7.0 with the same 18 default checks; the
   guard still pinned v5.6.0, so since that action update it rejected every scan

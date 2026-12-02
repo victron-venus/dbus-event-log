@@ -4,6 +4,11 @@
 
 ### Changed
 
+- open or refresh one tracking issue when a workflow fails on `main`, and close
+  it once the failing workflows pass again, so a red default branch is noticed
+  without watching the Actions tab. The workflow tests keep the watched
+  workflows equal to those that trigger themselves on `main`, and the triage
+  script ships in the source distribution with the tests that load it.
 - fail the pull-request gate when the pinned `ossf/scorecard-action` release is
   not the Scorecard release the completeness guard expects, so an automatic
   action bump cannot reach `main` before the guard and its fixture are

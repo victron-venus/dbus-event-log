@@ -1,0 +1,34 @@
+# Record a red default branch in the issue tracker instead of the Actions tab.
+# Every workflow that triggers itself on main is listed here, and
+# .github/workflow-tests/test_default_branch_triage.py keeps the list complete.
+name: Default branch failure triage
+on:
+  workflow_run:
+    workflows:
+      - Release pipeline
+      - Scorecard supply-chain security
+    branches:
+      - main
+    types:
+      - completed
+
+permissions:
+  contents: read
+
+jobs:
+  triage:
+    name: Update the tracking issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Open, refresh or close the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/main_failure_triage.py

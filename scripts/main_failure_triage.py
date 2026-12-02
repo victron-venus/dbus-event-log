@@ -60,9 +60,10 @@ class Client:
         return json.loads(body) if body else None
 
 
-def problems(call: Transport, branch: str) -> list[Problem]:
+def problems(client: Client, branch: str) -> list[Problem]:
     """Return the watched workflows that failed or have no completed run on the branch."""
-    listing = call("GET", "/actions/workflows?per_page=100", None)
+    actions = f"/repos/{client.repository}/actions/workflows"
+    listing = client.call("GET", f"{actions}?per_page=100", None)
     if not isinstance(listing, dict) or not isinstance(listing.get("workflows"), list):
         raise ValueError("Workflow listing is malformed")
     ids = {
@@ -75,9 +76,9 @@ def problems(call: Transport, branch: str) -> list[Problem]:
         raise ValueError(f"No workflow named {missing}")
     found: list[Problem] = []
     for workflow in sorted(WATCHED):
-        runs = call(
+        runs = client.call(
             "GET",
-            f"/actions/workflows/{ids[workflow]}/runs"
+            f"{actions}/{ids[workflow]}/runs"
             f"?branch={urllib.parse.quote(branch)}&status=completed&per_page=1",
             None,
         )
@@ -119,7 +120,7 @@ def render(found: list[Problem]) -> str:
 
 def sync(client: Client, branch: str) -> str:
     """Create, refresh or close the tracking issue; report what changed."""
-    found = problems(client.call, branch)
+    found = problems(client, branch)
     body = render(found)
     listing = client.call(
         "GET", f"/repos/{client.repository}/issues?labels={LABEL}&state=open", None

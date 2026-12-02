@@ -54,43 +54,51 @@ class Recorder:
         return recorded
 
 
+def api(*responses: Any) -> tuple[Any, Recorder]:
+    """Return a client over a recording transport, and the recorder."""
+    recorder = Recorder(*responses)
+    return TRIAGE.Client("token", "o/r", recorder), recorder
+
+
 class ProblemTests(unittest.TestCase):
     """Read the watched workflows' latest completed runs."""
 
     def test_reports_only_watched_workflows_that_failed(self) -> None:
-        recorder = Recorder(listing(*TRIAGE.WATCHED), runs(), runs("success"))
-        found = TRIAGE.problems(recorder, "main")
+        client, _ = api(listing(*TRIAGE.WATCHED), runs(), runs("success"))
+        found = TRIAGE.problems(client, "main")
         self.assertEqual([item.workflow for item in found], [TRIAGE.WATCHED[0]])
         self.assertEqual((found[0].conclusion, found[0].sha), ("failure", SHA))
 
     def test_reports_a_workflow_with_no_completed_run(self) -> None:
-        recorder = Recorder(listing(*TRIAGE.WATCHED), runs(None), runs("success"))
-        found = TRIAGE.problems(recorder, "main")
+        client, _ = api(listing(*TRIAGE.WATCHED), runs(None), runs("success"))
+        found = TRIAGE.problems(client, "main")
         self.assertEqual(
             [(item.workflow, item.conclusion, item.url) for item in found],
             [(TRIAGE.WATCHED[0], None, "")],
         )
 
-    def test_reads_the_latest_completed_run_on_the_branch(self) -> None:
-        recorder = Recorder(listing(*TRIAGE.WATCHED), runs(), runs())
-        TRIAGE.problems(recorder, "main")
-        self.assertTrue(recorder.calls[1][1].startswith("/actions/workflows/1/runs"))
-        self.assertTrue(recorder.calls[1][1].endswith(QUERY))
+    def test_requests_are_repository_qualified(self) -> None:
+        client, recorder = api(listing(*TRIAGE.WATCHED), runs(), runs("success"))
+        TRIAGE.problems(client, "main")
+        self.assertEqual(
+            [path for _, path, _ in recorder.calls],
+            [
+                "/repos/o/r/actions/workflows?per_page=100",
+                "/repos/o/r/actions/workflows/1/runs" + QUERY,
+                "/repos/o/r/actions/workflows/2/runs" + QUERY,
+            ],
+        )
 
     def test_ignores_conclusions_that_are_not_failures(self) -> None:
         for conclusion in ("success", "cancelled", "skipped", "neutral"):
             with self.subTest(conclusion=conclusion):
-                recorder = Recorder(
-                    listing(*TRIAGE.WATCHED),
-                    runs(conclusion),
-                    runs(conclusion),
-                )
-                self.assertEqual(TRIAGE.problems(recorder, "main"), [])
+                client, _ = api(listing(*TRIAGE.WATCHED), runs(conclusion), runs(conclusion))
+                self.assertEqual(TRIAGE.problems(client, "main"), [])
 
     def test_requires_every_watched_workflow_to_exist(self) -> None:
-        recorder = Recorder(listing(TRIAGE.WATCHED[0]))
+        client, _ = api(listing(TRIAGE.WATCHED[0]))
         with self.assertRaisesRegex(ValueError, "No workflow named Scorecard"):
-            TRIAGE.problems(recorder, "main")
+            TRIAGE.problems(client, "main")
 
 
 class RenderTests(unittest.TestCase):
@@ -116,8 +124,8 @@ class SyncTests(unittest.TestCase):
 
     def client(self, *responses: Any) -> Any:
         """Return a client recording requests against canned responses."""
-        self.recorder = Recorder(*responses)
-        return TRIAGE.Client("token", "o/r", self.recorder)
+        client, self.recorder = api(*responses)
+        return client
 
     def open_issue(self, body: str = "old") -> list[dict[str, Any]]:
         """Return the issue listing holding one open tracking issue."""

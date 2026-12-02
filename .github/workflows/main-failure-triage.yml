@@ -15,6 +15,10 @@ on:
     types:
       - completed
 
+concurrency:
+  group: default-branch-failure-triage
+  cancel-in-progress: false
+
 permissions:
   contents: read
 

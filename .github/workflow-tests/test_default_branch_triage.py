@@ -81,6 +81,12 @@ class DefaultBranchTriageTests(unittest.TestCase):
         self.assertEqual(trigger["branches"], ["main"])
         self.assertEqual(trigger["types"], ["completed"])
 
+    def test_triage_runs_are_serialized(self) -> None:
+        self.assertEqual(
+            load(NAME)["concurrency"],
+            {"group": "default-branch-failure-triage", "cancel-in-progress": "false"},
+        )
+
     def test_permissions_are_limited_to_the_tracking_issue(self) -> None:
         document = load(NAME)
         self.assertEqual(document["permissions"], {"contents": "read"})

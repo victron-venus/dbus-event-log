@@ -4,6 +4,10 @@
 
 ### Changed
 
+- revalidate the Scorecard completeness contract for `ossf/scorecard-action`
+  v2.6.0, which reports Scorecard v5.7.0 with the same 18 default checks; the
+  guard still pinned v5.6.0, so since that action update it rejected every scan
+  and blocked the code-scanning upload.
 - fail the quality gate before any container build when the digest-pinned base
   image and the pinned Debian snapshots disagree on `libc6`/`libc6-dev` or
   `zlib1g`/`zlib1g-dev`, and confirm the recorded versions inside the pulled

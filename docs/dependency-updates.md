@@ -42,3 +42,10 @@ the supported native locks for `.github/requirements-build.in`,
 hashed outputs together with source changes. The named Bandit 1.9.2 constraint
 and Python 3.14 container tag qualification remain in force. Supported security
 updates in these independent units remain automatic.
+
+A `scorecard-action` update also changes the Scorecard release that the action
+reports, which `scripts/validate_scorecard_json.py` pins to the release it was
+revalidated against. Revalidate that pin and the fixture in
+`tests/test_validate_scorecard_json.py` against the new action's output in the
+same change, otherwise the guard rejects every scan and the code-scanning
+upload stops.

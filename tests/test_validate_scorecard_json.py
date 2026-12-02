@@ -23,12 +23,12 @@ SHA = "a" * 40
 
 
 def complete() -> dict[str, Any]:
-    """Build v5.6.0 output independently of the validator's contract constants."""
+    """Build v5.7.0 output independently of the validator's contract constants."""
     return {
         "repo": {"name": f"github.com/{REPO}", "commit": SHA},
         "scorecard": {
-            "version": "v5.6.0",
-            "commit": "61e84743356275f6ffca23b1b2f2cb945e19eb96",
+            "version": "v5.7.0",
+            "commit": "d7552fb3cdc05e9f6426177d3328887304fce554",
         },
         "checks": [
             {"name": name, "score": 10}
@@ -164,13 +164,21 @@ class ScorecardJSONTests(unittest.TestCase):
                 "scorecard",
                 {"version": "v5.5.0", "commit": "c395761df6afe1a69e476bc60a013a94bcbc153f"},
             ),
-            ("scorecard", {"version": "v5.6.0", "commit": "b" * 40}),
+            (
+                "scorecard",
+                {"version": "v5.6.0", "commit": "61e84743356275f6ffca23b1b2f2cb945e19eb96"},
+            ),
+            ("scorecard", {"version": "v5.7.0", "commit": "b" * 40}),
         ):
             with self.subTest(field=field, value=value):
                 result = complete()
                 result[field] = value
                 with self.assertRaises((TypeError, ValueError)):
                     guard.validate(result, REPO, SHA)
+
+    def test_contract_pin_matches_the_observed_upstream_release(self) -> None:
+        """Catch a bump that updates only the guard or only this fixture."""
+        self.assertEqual(guard.VERSION, complete()["scorecard"])
 
     def test_every_default_check_is_required_and_experimental_checks_fail(self) -> None:
         for check in complete()["checks"]:

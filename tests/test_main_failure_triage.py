@@ -1,7 +1,6 @@
 """Exercise the default-branch failure tracking issue."""
 
 import importlib.util
-import json
 import sys
 import unittest
 from pathlib import Path
@@ -17,31 +16,18 @@ TRIAGE: Any = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = TRIAGE
 SPEC.loader.exec_module(TRIAGE)
 SHA = "a" * 40
+RUN = "https://github.com/o/r/actions/runs/17"
+QUERY = "?branch=main&status=completed&per_page=1"
 
 
-def event(**changes: Any) -> dict[str, Any]:
-    """Build the workflow_run payload the workflow receives."""
-    run: dict[str, Any] = {
-        "name": "Release pipeline",
-        "id": 17,
-        "conclusion": "failure",
-        "head_branch": "main",
-        "html_url": "https://github.com/o/r/actions/runs/17",
-        "head_sha": SHA,
-    }
-    run.update(changes)
-    return {"workflow_run": run}
+def listing(*names: str) -> dict[str, Any]:
+    """Return the workflow listing for the named workflows."""
+    return {"workflows": [{"id": index, "name": name} for index, name in enumerate(names, 1)]}
 
 
-def failure(name: str, run_id: int) -> Any:
-    """Build one recorded failure."""
-    return TRIAGE.Failure(
-        workflow=name,
-        run_id=run_id,
-        conclusion="failure",
-        url=f"https://github.com/o/r/actions/runs/{run_id}",
-        sha=SHA,
-    )
+def runs(conclusion: str = "failure") -> dict[str, Any]:
+    """Return one latest completed run with the given conclusion."""
+    return {"workflow_runs": [{"conclusion": conclusion, "html_url": RUN, "head_sha": SHA}]}
 
 
 class Recorder:
@@ -65,164 +51,100 @@ class Recorder:
         return recorded
 
 
-class WorkflowRunTests(unittest.TestCase):
-    """Read the completed run out of the event payload."""
+class FailingRunTests(unittest.TestCase):
+    """Read the watched workflows' latest completed runs."""
 
-    def test_reads_the_completed_run(self) -> None:
-        run = TRIAGE.workflow_run(event())
-        self.assertEqual(
-            (run.workflow, run.run_id, run.conclusion),
-            ("Release pipeline", 17, "failure"),
-        )
-        self.assertEqual(
-            (run.branch, run.url, run.sha),
-            ("main", "https://github.com/o/r/actions/runs/17", SHA),
-        )
+    def test_reports_only_failing_watched_workflows(self) -> None:
+        recorder = Recorder(listing(*TRIAGE.WATCHED), runs(), runs("success"))
+        failing = TRIAGE.failing_runs(recorder, "main")
+        self.assertEqual([item.workflow for item in failing], [TRIAGE.WATCHED[0]])
+        self.assertEqual((failing[0].conclusion, failing[0].sha), ("failure", SHA))
 
-    def test_rejects_a_payload_without_a_complete_run(self) -> None:
-        payloads: tuple[dict[str, Any], ...] = (
-            {},
-            {"workflow_run": {}},
-            {"workflow_run": {"name": "x"}},
-        )
-        for payload in payloads:
-            with self.subTest(payload=payload), self.assertRaises(ValueError):
-                TRIAGE.workflow_run(payload)
+    def test_reads_the_latest_completed_run_on_the_branch(self) -> None:
+        recorder = Recorder(listing(*TRIAGE.WATCHED), runs(), runs())
+        TRIAGE.failing_runs(recorder, "main")
+        self.assertTrue(recorder.calls[1][1].startswith("/actions/workflows/1/runs"))
+        self.assertTrue(recorder.calls[1][1].endswith(QUERY))
 
+    def test_ignores_conclusions_that_are_not_failures(self) -> None:
+        for conclusion in ("success", "cancelled", "skipped", "neutral"):
+            with self.subTest(conclusion=conclusion):
+                recorder = Recorder(
+                    listing(*TRIAGE.WATCHED),
+                    runs(conclusion),
+                    runs(conclusion),
+                )
+                self.assertEqual(TRIAGE.failing_runs(recorder, "main"), [])
 
-class ApplyTests(unittest.TestCase):
-    """Track the latest run per workflow without losing ordering."""
-
-    def test_records_and_replaces_a_failure(self) -> None:
-        state = TRIAGE.apply({}, TRIAGE.workflow_run(event()), "main")
-        self.assertEqual(state["Release pipeline"].run_id, 17)
-        newer = TRIAGE.apply(state, TRIAGE.workflow_run(event(id=18)), "main")
-        self.assertEqual(newer["Release pipeline"].run_id, 18)
-
-    def test_older_and_foreign_runs_do_not_change_the_state(self) -> None:
-        state = {"Release pipeline": failure("Release pipeline", 18)}
-        self.assertEqual(state, TRIAGE.apply(state, TRIAGE.workflow_run(event(id=17)), "main"))
-        self.assertEqual(
-            state,
-            TRIAGE.apply(state, TRIAGE.workflow_run(event(head_branch="topic", id=19)), "main"),
-        )
-
-    def test_passing_run_clears_only_its_workflow(self) -> None:
-        state = {
-            "Release pipeline": failure("Release pipeline", 17),
-            "Scorecard supply-chain security": failure("Scorecard supply-chain security", 5),
-        }
-        cleared = TRIAGE.apply(
-            state, TRIAGE.workflow_run(event(conclusion="success", id=18)), "main"
-        )
-        self.assertEqual(list(cleared), ["Scorecard supply-chain security"])
-
-    def test_stale_success_does_not_clear_a_newer_failure(self) -> None:
-        state = {"Release pipeline": failure("Release pipeline", 18)}
-        self.assertEqual(
-            state,
-            TRIAGE.apply(state, TRIAGE.workflow_run(event(conclusion="success", id=17)), "main"),
-        )
+    def test_requires_every_watched_workflow_to_exist(self) -> None:
+        recorder = Recorder(listing(TRIAGE.WATCHED[0]))
+        with self.assertRaisesRegex(ValueError, "No workflow named Scorecard"):
+            TRIAGE.failing_runs(recorder, "main")
 
 
 class RenderTests(unittest.TestCase):
-    """Keep the issue body readable and machine-readable at once."""
+    """Render the failures found now."""
 
-    def test_roundtrips_state_through_the_issue_body(self) -> None:
-        state = {
-            "Release pipeline": failure("Release pipeline", 17),
-            "Scorecard supply-chain security": failure("Scorecard supply-chain security", 5),
-        }
-        self.assertEqual(TRIAGE.parse(TRIAGE.render(state)), state)
+    def test_lists_each_failure(self) -> None:
+        body = TRIAGE.render([TRIAGE.Failing(TRIAGE.WATCHED[0], "failure", RUN, SHA)])
+        self.assertIn(f"| {TRIAGE.WATCHED[0]} | failure | [run]({RUN}) | `{SHA}` |", body)
 
-    def test_render_is_stable_for_the_same_state(self) -> None:
-        state = {"b": failure("b", 2), "a": failure("a", 1)}
-        self.assertEqual(TRIAGE.render(state), TRIAGE.render(dict(reversed(list(state.items())))))
-
-    def test_table_cells_stay_on_one_row(self) -> None:
-        state = {"a|b\nc": failure("a|b\nc", 1)}
-        body = TRIAGE.render(state)
-        self.assertIn("| a\\|b c | failure |", body)
-        self.assertEqual(TRIAGE.parse(body), state)
-
-    def test_empty_state_says_nothing_is_failing(self) -> None:
-        body = TRIAGE.render({})
-        self.assertIn("No tracked workflow is failing on the default branch.", body)
-        self.assertEqual(TRIAGE.parse(body), {})
-
-    def test_body_without_a_state_marker_is_empty(self) -> None:
-        self.assertEqual(TRIAGE.parse("an issue a human wrote"), {})
-
-    def test_malformed_state_is_rejected(self) -> None:
-        bodies = (
-            TRIAGE.MARKER + "not json -->",
-            TRIAGE.MARKER + json.dumps({"failures": {}}) + " -->",
-            TRIAGE.MARKER + json.dumps({"failures": [{"workflow": "x"}]}) + " -->",
+    def test_reports_nothing_failing(self) -> None:
+        self.assertEqual(
+            TRIAGE.render([]),
+            "No watched workflow is failing on the default branch.\n",
         )
-        for body in bodies:
-            with (
-                self.subTest(body=body),
-                self.assertRaises(ValueError),
-            ):
-                TRIAGE.parse(body)
 
 
-class TriageTests(unittest.TestCase):
-    """Open, refresh and close exactly one issue."""
+class SyncTests(unittest.TestCase):
+    """Create, refresh or close exactly one issue."""
 
     def client(self, *responses: Any) -> Any:
         """Return a client recording requests against canned responses."""
         self.recorder = Recorder(*responses)
         return TRIAGE.Client("token", "o/r", self.recorder)
 
-    def test_opens_the_tracking_issue(self) -> None:
-        outcome = TRIAGE.triage(self.client([]), event(), "main")
-        self.assertEqual(outcome, "created")
-        self.assertEqual(len(self.recorder.calls), 2)
-        method, path, _ = self.recorder.calls[1]
-        payload = self.recorder.payload(1)
-        self.assertEqual((method, path), ("POST", "/repos/o/r/issues"))
+    def open_issue(self, body: str = "old") -> list[dict[str, Any]]:
+        """Return the issue listing holding one open tracking issue."""
+        return [{"number": 7, "body": body}]
+
+    def test_opens_the_issue_when_absent(self) -> None:
+        client = self.client(listing(*TRIAGE.WATCHED), runs(), runs("success"), [])
+        self.assertEqual(TRIAGE.sync(client, "main"), "created")
+        payload = self.recorder.payload(4)
         self.assertEqual(payload["title"], "Default branch workflow failures")
         self.assertEqual(payload["labels"], ["default-branch-failure"])
-        self.assertIn("| Release pipeline | failure |", payload["body"])
+        self.assertIn(f"| {TRIAGE.WATCHED[0]} | failure |", payload["body"])
 
-    def test_refreshes_the_open_issue(self) -> None:
-        body = TRIAGE.render({"Release pipeline": failure("Release pipeline", 17)})
-        client = self.client([{"number": 7, "body": body}])
-        outcome = TRIAGE.triage(
-            client,
-            event(name="Scorecard supply-chain security", id=5),
-            "main",
+    def test_refreshes_a_stale_body(self) -> None:
+        client = self.client(listing(*TRIAGE.WATCHED), runs(), runs("success"), self.open_issue())
+        self.assertEqual(TRIAGE.sync(client, "main"), "updated")
+        self.assertIn(f"| {TRIAGE.WATCHED[0]} | failure |", self.recorder.payload(4)["body"])
+
+    def test_leaves_an_identical_body_alone(self) -> None:
+        body = TRIAGE.render([TRIAGE.Failing(TRIAGE.WATCHED[0], "failure", RUN, SHA)])
+        client = self.client(
+            listing(*TRIAGE.WATCHED), runs(), runs("success"), self.open_issue(body)
         )
-        self.assertEqual(outcome, "updated")
-        method, path, _ = self.recorder.calls[1]
-        payload = self.recorder.payload(1)
-        self.assertEqual((method, path), ("PATCH", "/repos/o/r/issues/7"))
-        self.assertEqual(
-            sorted(TRIAGE.parse(payload["body"])),
-            ["Release pipeline", "Scorecard supply-chain security"],
+        self.assertEqual(TRIAGE.sync(client, "main"), "unchanged")
+        self.assertEqual(len(self.recorder.calls), 4)
+
+    def test_closes_the_issue_when_nothing_fails(self) -> None:
+        client = self.client(
+            listing(*TRIAGE.WATCHED),
+            runs("success"),
+            runs("success"),
+            self.open_issue(),
         )
-
-    def test_repeated_run_is_a_no_op(self) -> None:
-        body = TRIAGE.render({"Release pipeline": failure("Release pipeline", 17)})
-        client = self.client([{"number": 7, "body": body}])
-        self.assertEqual(TRIAGE.triage(client, event(), "main"), "unchanged")
-        self.assertEqual(len(self.recorder.calls), 1)
-
-    def test_passing_run_closes_the_issue(self) -> None:
-        body = TRIAGE.render({"Release pipeline": failure("Release pipeline", 17)})
-        client = self.client([{"number": 7, "body": body}])
-        outcome = TRIAGE.triage(client, event(conclusion="success", id=18), "main")
-        self.assertEqual(outcome, "closed")
-        payload = self.recorder.payload(1)
+        self.assertEqual(TRIAGE.sync(client, "main"), "closed")
+        payload = self.recorder.payload(4)
         self.assertEqual(payload["state"], "closed")
-        self.assertEqual(TRIAGE.parse(payload["body"]), {})
+        self.assertIn("No watched workflow is failing", payload["body"])
 
-    def test_other_branches_are_ignored_before_any_request(self) -> None:
-        client = self.client()
-        outcome = TRIAGE.triage(client, event(head_branch="topic"), "main")
-        self.assertEqual(outcome, "ignored")
-        self.assertEqual(self.recorder.calls, [])
+    def test_does_nothing_without_an_issue_or_a_failure(self) -> None:
+        client = self.client(listing(*TRIAGE.WATCHED), runs("success"), runs("success"), [])
+        self.assertEqual(TRIAGE.sync(client, "main"), "unchanged")
+        self.assertEqual(len(self.recorder.calls), 4)
 
 
 if __name__ == "__main__":

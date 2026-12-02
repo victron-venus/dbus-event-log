@@ -1,176 +1,47 @@
-"""Record default-branch workflow failures in one tracking issue.
+"""Keep one issue listing the workflows failing on the default branch.
 
-Read the completed run from ``GITHUB_EVENT_PATH`` and refresh the open issue
-labelled ``default-branch-failure``: a failing workflow adds or replaces its row,
-and a later passing run of the same workflow removes it and closes the issue
-once nothing is failing. The issue therefore describes the default branch as it
-is now, instead of accumulating runs nobody revisits.
+The body is rendered from the latest completed run of each watched workflow, so
+it needs no stored state: a passing run drops its row, and the issue closes when
+nothing is failing. Every completed run of a watched workflow triggers a resync.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import re
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, TypeAlias
 
 API_ROOT = "https://api.github.com"
 TITLE = "Default branch workflow failures"
 LABEL = "default-branch-failure"
-MARKER = "<!-- default-branch-failure: "
 FAILURES = frozenset({"failure", "startup_failure", "timed_out"})
-STATE = re.compile(re.escape(MARKER) + r"(?P<state>.*?) -->")
-Transport = Callable[[str, str, "dict[str, Any] | None"], Any]
+WATCHED = ("Release pipeline", "Scorecard supply-chain security")
+Transport: TypeAlias = Callable[[str, str, dict[str, Any] | None], Any]
 
 
 @dataclass(frozen=True)
-class Run:
-    """One completed run of a default-branch workflow."""
+class Failing:
+    """A watched workflow whose latest completed run on the branch failed."""
 
     workflow: str
-    run_id: int
-    conclusion: str
-    branch: str
-    url: str
-    sha: str
-
-
-@dataclass(frozen=True)
-class Failure:
-    """The latest failing run of one workflow."""
-
-    workflow: str
-    run_id: int
     conclusion: str
     url: str
     sha: str
-
-
-def text(value: object, name: str) -> str:
-    """Require a non-empty string from an event or a recorded state."""
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Workflow run event is missing {name}")
-    return value
-
-
-def number(value: object, name: str) -> int:
-    """Require an integer identifier from an event or a recorded state."""
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise ValueError(f"Workflow run event is missing {name}")
-    return value
-
-
-def workflow_run(event: object) -> Run:
-    """Read the completed run from a workflow_run event payload."""
-    if not isinstance(event, dict):
-        raise ValueError("Event payload is not an object")
-    run = event.get("workflow_run")
-    if not isinstance(run, dict):
-        raise ValueError("Event payload has no workflow_run")
-    return Run(
-        workflow=text(run.get("name"), "workflow_run.name"),
-        run_id=number(run.get("id"), "workflow_run.id"),
-        conclusion=text(run.get("conclusion"), "workflow_run.conclusion"),
-        branch=text(run.get("head_branch"), "workflow_run.head_branch"),
-        url=text(run.get("html_url"), "workflow_run.html_url"),
-        sha=text(run.get("head_sha"), "workflow_run.head_sha"),
-    )
-
-
-def apply(state: dict[str, Failure], run: Run, branch: str) -> dict[str, Failure]:
-    """Record a failure or clear a workflow, never regressing to an older run."""
-    if run.branch != branch:
-        return state
-    current = state.get(run.workflow)
-    if run.conclusion in FAILURES:
-        if current is not None and current.run_id >= run.run_id:
-            return state
-        return {
-            **state,
-            run.workflow: Failure(
-                workflow=run.workflow,
-                run_id=run.run_id,
-                conclusion=run.conclusion,
-                url=run.url,
-                sha=run.sha,
-            ),
-        }
-    if current is None or current.run_id >= run.run_id:
-        return state
-    return {name: failure for name, failure in state.items() if name != run.workflow}
-
-
-def cell(value: str) -> str:
-    """Keep one value inside one table cell."""
-    return value.replace("|", "\\|").replace("\n", " ").strip()
-
-
-def render(state: dict[str, Failure]) -> str:
-    """Render the issue body together with its machine-readable state."""
-    ordered = [state[name] for name in sorted(state, key=str.casefold)]
-    lines = [
-        "Failures of the workflows that run on the default branch are recorded",
-        "here, so a red `main` is noticed without watching the Actions tab. A",
-        "later passing run of the same workflow removes its row, and this issue",
-        "closes when no tracked workflow is failing.",
-    ]
-    if ordered:
-        lines += [
-            "",
-            "| Workflow | Result | Run | Commit |",
-            "| --- | --- | --- | --- |",
-        ]
-        lines += [
-            f"| {cell(failure.workflow)} | {cell(failure.conclusion)} | "
-            f"[#{failure.run_id}]({failure.url}) | `{cell(failure.sha)}` |"
-            for failure in ordered
-        ]
-    else:
-        lines += ["", "No tracked workflow is failing on the default branch."]
-    payload = {"failures": [asdict(failure) for failure in ordered]}
-    lines += ["", MARKER + json.dumps(payload, sort_keys=True) + " -->"]
-    return "\n".join(lines) + "\n"
-
-
-def parse(body: str) -> dict[str, Failure]:
-    """Read the recorded state, rejecting a body edited into an unusable shape."""
-    match = STATE.search(body)
-    if match is None:
-        return {}
-    recorded = json.loads(match["state"])
-    rows = recorded.get("failures") if isinstance(recorded, dict) else None
-    if not isinstance(rows, list):
-        raise ValueError("Tracking issue state is malformed")
-    state: dict[str, Failure] = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            raise ValueError("Tracking issue state is malformed")
-        failure = Failure(
-            workflow=text(row.get("workflow"), "workflow"),
-            run_id=number(row.get("run_id"), "run_id"),
-            conclusion=text(row.get("conclusion"), "conclusion"),
-            url=text(row.get("url"), "url"),
-            sha=text(row.get("sha"), "sha"),
-        )
-        state[failure.workflow] = failure
-    return state
 
 
 @dataclass
 class Client:
-    """Send the issue requests with the token the workflow grants."""
+    """Send requests with the token and permissions the workflow grants."""
 
     token: str
     repository: str
     transport: Transport | None = None
 
-    def call(
-        self, method: str, path: str, payload: dict[str, Any] | None = None
-    ) -> Any:
+    def call(self, method: str, path: str, payload: dict[str, Any] | None) -> Any:
         """Send one REST request, or the transport standing in for it."""
         if self.transport is not None:
             return self.transport(method, path, payload)
@@ -189,59 +60,101 @@ class Client:
         return json.loads(body) if body else None
 
 
-def triage(client: Client, event: object, branch: str) -> str:
+def failing_runs(call: Transport, branch: str) -> list[Failing]:
+    """Return the watched workflows whose latest completed run on the branch failed."""
+    listing = call("GET", "/actions/workflows?per_page=100", None)
+    if not isinstance(listing, dict) or not isinstance(listing.get("workflows"), list):
+        raise ValueError("Workflow listing is malformed")
+    ids = {
+        workflow["name"]: workflow["id"]
+        for workflow in listing["workflows"]
+        if isinstance(workflow, dict) and workflow.get("name") in WATCHED
+    }
+    if set(ids) != set(WATCHED):
+        missing = ", ".join(sorted(set(WATCHED) - set(ids)))
+        raise ValueError(f"No workflow named {missing}")
+    failing: list[Failing] = []
+    for workflow in sorted(WATCHED):
+        runs = call(
+            "GET",
+            f"/actions/workflows/{ids[workflow]}/runs"
+            f"?branch={urllib.parse.quote(branch)}&status=completed&per_page=1",
+            None,
+        )
+        latest = runs.get("workflow_runs") if isinstance(runs, dict) else None
+        if not latest:
+            continue
+        if latest[0]["conclusion"] in FAILURES:
+            failing.append(
+                Failing(
+                    workflow=workflow,
+                    conclusion=latest[0]["conclusion"],
+                    url=latest[0]["html_url"],
+                    sha=latest[0]["head_sha"],
+                )
+            )
+    return failing
+
+
+def render(failing: list[Failing]) -> str:
+    """Render the tracking issue body for the failures found now."""
+    if not failing:
+        return "No watched workflow is failing on the default branch.\n"
+    lines = [
+        "The watched workflows whose latest completed run on the default branch",
+        "failed are listed below. The issue closes when they pass again.",
+        "",
+        "| Workflow | Result | Run | Commit |",
+        "| --- | --- | --- | --- |",
+    ]
+    lines += [
+        f"| {item.workflow} | {item.conclusion} | [run]({item.url}) | `{item.sha}` |"
+        for item in failing
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def sync(client: Client, branch: str) -> str:
     """Create, refresh or close the tracking issue; report what changed."""
-    run = workflow_run(event)
-    if run.branch != branch:
-        return "ignored"
-    issues = client.call(
-        "GET",
-        f"/repos/{client.repository}/issues?labels={LABEL}&state=open&per_page=100",
+    failing = failing_runs(client.call, branch)
+    body = render(failing)
+    listing = client.call(
+        "GET", f"/repos/{client.repository}/issues?labels={LABEL}&state=open", None
     )
-    if not isinstance(issues, list):
+    if not isinstance(listing, list):
         raise ValueError("Issue listing is not a list")
-    issue = issues[0] if issues else None
-    number: object = None
-    state: dict[str, Failure] = {}
-    if issue is not None:
-        if not isinstance(issue, dict):
-            raise ValueError("Issue listing entry is not an object")
-        number = issue.get("number")
-        body = issue.get("body")
-        state = parse(body if isinstance(body, str) else "")
-    updated = apply(state, run, branch)
-    if updated == state:
-        return "unchanged"
-    rendered = render(updated)
-    if number is None:
+    if not listing:
+        if not failing:
+            return "unchanged"
         client.call(
             "POST",
             f"/repos/{client.repository}/issues",
-            {"title": TITLE, "body": rendered, "labels": [LABEL]},
+            {"title": TITLE, "body": body, "labels": [LABEL]},
         )
         return "created"
-    payload: dict[str, Any] = {"body": rendered}
-    if not updated:
-        payload |= {"state": "closed", "state_reason": "completed"}
-    client.call("PATCH", f"/repos/{client.repository}/issues/{number}", payload)
-    return "updated" if updated else "closed"
+    issue = listing[0]
+    number = issue["number"]
+    if not failing:
+        client.call(
+            "PATCH",
+            f"/repos/{client.repository}/issues/{number}",
+            {"body": body, "state": "closed", "state_reason": "completed"},
+        )
+        return "closed"
+    if issue.get("body") == body:
+        return "unchanged"
+    client.call("PATCH", f"/repos/{client.repository}/issues/{number}", {"body": body})
+    return "updated"
 
 
 def main() -> int:
-    """Triage the run described by the event the workflow received."""
-    path = Path(os.environ["GITHUB_EVENT_PATH"])
-    event = json.loads(path.read_text(encoding="utf-8"))
+    """Sync the tracking issue for the branch the event names."""
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
         raise SystemExit("GH_TOKEN or GITHUB_TOKEN is required")
-    branch = "main"
-    repository = event.get("repository") if isinstance(event, dict) else None
-    if isinstance(repository, dict):
-        name = repository.get("default_branch")
-        if isinstance(name, str) and name:
-            branch = name
-    outcome = triage(Client(token, os.environ["GITHUB_REPOSITORY"]), event, branch)
-    print(f"Default branch failure triage: {outcome}")
+    client = Client(token, os.environ["GITHUB_REPOSITORY"])
+    branch = os.environ.get("DEFAULT_BRANCH", "main")
+    print(f"Default branch failure triage: {sync(client, branch)}")
     return 0
 
 

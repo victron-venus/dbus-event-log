@@ -52,6 +52,7 @@ class DefaultBranchTriageTests(unittest.TestCase):
     def test_every_default_branch_workflow_is_watched(self) -> None:
         watched = set(load(NAME)["on"]["workflow_run"]["workflows"])
         self.assertEqual(watched, default_branch_workflows())
+        self.assertEqual(watched, set(TRIAGE.WATCHED))
 
     def test_runs_only_on_completed_default_branch_runs(self) -> None:
         document = load(NAME)
@@ -65,13 +66,19 @@ class DefaultBranchTriageTests(unittest.TestCase):
         self.assertEqual(document["permissions"], {"contents": "read"})
         self.assertEqual(
             document["jobs"]["triage"]["permissions"],
-            {"contents": "read", "issues": "write"},
+            {"actions": "read", "contents": "read", "issues": "write"},
         )
 
     def test_the_script_owns_the_issue_identity(self) -> None:
         step = load(NAME)["jobs"]["triage"]["steps"][-1]
         self.assertEqual(step["run"], "python3 scripts/main_failure_triage.py")
-        self.assertEqual(step["env"], {"GH_TOKEN": "${{ github.token }}"})
+        self.assertEqual(
+            step["env"],
+            {
+                "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+                "GH_TOKEN": "${{ github.token }}",
+            },
+        )
         self.assertTrue((ROOT / "scripts/main_failure_triage.py").is_file())
         self.assertEqual(TRIAGE.TITLE, "Default branch workflow failures")
         self.assertEqual(TRIAGE.LABEL, "default-branch-failure")

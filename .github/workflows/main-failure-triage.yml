@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: read
       issues: write
     steps:
@@ -30,5 +31,6 @@ jobs:
           persist-credentials: false
       - name: Open, refresh or close the tracking issue
         env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/main_failure_triage.py

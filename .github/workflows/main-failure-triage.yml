@@ -1,10 +1,15 @@
 # Record a red default branch in the issue tracker instead of the Actions tab.
 # Every workflow that triggers itself on main is listed here, and
 # .github/workflow-tests/test_default_branch_triage.py keeps the list complete.
-# A manual run resyncs the issue without a commit; it always reads the default
-# branch, whatever ref it is dispatched from.
+# The daily schedule and a manual run resync the issue when a workflow_run event
+# never arrived, such as during an outage; both always read the default branch,
+# whatever ref a manual run is dispatched from. This workflow is deliberately
+# absent from its own watched list: it resyncs on a schedule, so watching it
+# would make a failing resync queue more resyncs.
 name: Default branch failure triage
 on:
+  schedule:
+    - cron: "17 5 * * *"
   workflow_dispatch: {}
   workflow_run:
     workflows:

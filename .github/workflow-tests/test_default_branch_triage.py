@@ -45,12 +45,24 @@ def default_branch_workflows() -> set[str]:
     """Name every workflow that runs on the default branch by itself."""
     names = set()
     for path in (ROOT / ".github/workflows").glob("*.yml"):
-        if path.name == NAME:
-            continue
         document = load(path.name)
         if runs_by_itself(document.get("on") or {}):
             names.add(document["name"])
     return names
+
+
+def resync_name() -> str:
+    """Name the workflow that maintains the tracking issue."""
+    return load(NAME)["name"]
+
+
+def watched_workflows() -> set[str]:
+    """Name the default-branch workflows that are watched, which excludes the resync.
+
+    The resync runs on a schedule of its own, so watching it would make one
+    failing resync queue another one instead of reporting a workflow failure.
+    """
+    return default_branch_workflows() - {resync_name()}
 
 
 class DefaultBranchTriageTests(unittest.TestCase):
@@ -58,7 +70,7 @@ class DefaultBranchTriageTests(unittest.TestCase):
 
     def test_every_default_branch_workflow_is_watched(self) -> None:
         watched = set(load(NAME)["on"]["workflow_run"]["workflows"])
-        self.assertEqual(watched, default_branch_workflows())
+        self.assertEqual(watched, watched_workflows())
         self.assertEqual(watched, set(TRIAGE.WATCHED))
 
     def test_manual_runs_are_not_default_branch_triggers(self) -> None:
@@ -68,12 +80,16 @@ class DefaultBranchTriageTests(unittest.TestCase):
         self.assertTrue(runs_by_itself({"push": {}, "workflow_dispatch": {}}))
         self.assertTrue(runs_by_itself({"schedule": [{"cron": "0 0 * * *"}]}))
 
-    def test_a_manual_run_resyncs_without_making_it_watched(self) -> None:
+    def test_the_resync_workflow_never_watches_itself(self) -> None:
         document = load(NAME)
-        self.assertEqual(set(document["on"]), {"workflow_dispatch", "workflow_run"})
-        self.assertFalse(runs_by_itself(document["on"]))
-        self.assertNotIn(document["name"], default_branch_workflows())
+        self.assertEqual(set(document["on"]), {"schedule", "workflow_dispatch", "workflow_run"})
+        self.assertIn(document["name"], default_branch_workflows())
+        self.assertNotIn(document["name"], watched_workflows())
         self.assertNotIn(document["name"], TRIAGE.WATCHED)
+        self.assertNotIn(document["name"], document["on"]["workflow_run"]["workflows"])
+
+    def test_resyncs_daily(self) -> None:
+        self.assertEqual(load(NAME)["on"]["schedule"], [{"cron": "17 5 * * *"}])
 
     def test_runs_on_completed_default_branch_runs(self) -> None:
         trigger = load(NAME)["on"]["workflow_run"]

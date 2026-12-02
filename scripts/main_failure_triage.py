@@ -2,7 +2,8 @@
 
 The body is rendered from the latest completed run of each watched workflow, so
 it needs no stored state: a passing run drops its row, and the issue closes when
-nothing is failing. Every completed run of a watched workflow triggers a resync.
+nothing is failing. Every completed run of a watched workflow triggers a resync,
+and a daily schedule covers an event that never arrived.
 """
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ API_ROOT = "https://api.github.com"
 TITLE = "Default branch workflow failures"
 LABEL = "default-branch-failure"
 FAILURES = frozenset({"failure", "startup_failure", "timed_out"})
+# This workflow is absent on purpose: it resyncs on a schedule itself, so watching
+# it would make one failing resync queue another instead of reporting a failure.
 WATCHED = ("Release pipeline", "Scorecard supply-chain security")
 Transport: TypeAlias = Callable[[str, str, dict[str, Any] | None], Any]
 

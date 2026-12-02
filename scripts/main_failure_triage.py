@@ -24,11 +24,11 @@ Transport: TypeAlias = Callable[[str, str, dict[str, Any] | None], Any]
 
 
 @dataclass(frozen=True)
-class Failing:
-    """A watched workflow whose latest completed run on the branch failed."""
+class Problem:
+    """A watched workflow that failed or has no completed run on the branch."""
 
     workflow: str
-    conclusion: str
+    conclusion: str | None
     url: str
     sha: str
 
@@ -60,8 +60,8 @@ class Client:
         return json.loads(body) if body else None
 
 
-def failing_runs(call: Transport, branch: str) -> list[Failing]:
-    """Return the watched workflows whose latest completed run on the branch failed."""
+def problems(call: Transport, branch: str) -> list[Problem]:
+    """Return the watched workflows that failed or have no completed run on the branch."""
     listing = call("GET", "/actions/workflows?per_page=100", None)
     if not isinstance(listing, dict) or not isinstance(listing.get("workflows"), list):
         raise ValueError("Workflow listing is malformed")
@@ -73,7 +73,7 @@ def failing_runs(call: Transport, branch: str) -> list[Failing]:
     if set(ids) != set(WATCHED):
         missing = ", ".join(sorted(set(WATCHED) - set(ids)))
         raise ValueError(f"No workflow named {missing}")
-    failing: list[Failing] = []
+    found: list[Problem] = []
     for workflow in sorted(WATCHED):
         runs = call(
             "GET",
@@ -83,48 +83,51 @@ def failing_runs(call: Transport, branch: str) -> list[Failing]:
         )
         latest = runs.get("workflow_runs") if isinstance(runs, dict) else None
         if not latest:
-            continue
-        if latest[0]["conclusion"] in FAILURES:
-            failing.append(
-                Failing(
+            found.append(Problem(workflow, None, "", ""))
+        elif latest[0]["conclusion"] in FAILURES:
+            found.append(
+                Problem(
                     workflow=workflow,
                     conclusion=latest[0]["conclusion"],
                     url=latest[0]["html_url"],
                     sha=latest[0]["head_sha"],
                 )
             )
-    return failing
+    return found
 
 
-def render(failing: list[Failing]) -> str:
-    """Render the tracking issue body for the failures found now."""
-    if not failing:
+def render(found: list[Problem]) -> str:
+    """Render the tracking issue body for the problems found now."""
+    if not found:
         return "No watched workflow is failing on the default branch.\n"
     lines = [
-        "The watched workflows whose latest completed run on the default branch",
-        "failed are listed below. The issue closes when they pass again.",
+        "The watched workflows that failed, or have no completed run, on the",
+        "default branch are listed below. The issue closes when none remains.",
         "",
         "| Workflow | Result | Run | Commit |",
         "| --- | --- | --- | --- |",
     ]
     lines += [
-        f"| {item.workflow} | {item.conclusion} | [run]({item.url}) | `{item.sha}` |"
-        for item in failing
+        f"| {item.workflow} "
+        f"| {item.conclusion or 'no completed run on the default branch'} "
+        f"| {f'[run]({item.url})' if item.url else '—'} "
+        f"| {f'`{item.sha}`' if item.sha else '—'} |"
+        for item in found
     ]
     return "\n".join(lines) + "\n"
 
 
 def sync(client: Client, branch: str) -> str:
     """Create, refresh or close the tracking issue; report what changed."""
-    failing = failing_runs(client.call, branch)
-    body = render(failing)
+    found = problems(client.call, branch)
+    body = render(found)
     listing = client.call(
         "GET", f"/repos/{client.repository}/issues?labels={LABEL}&state=open", None
     )
     if not isinstance(listing, list):
         raise ValueError("Issue listing is not a list")
     if not listing:
-        if not failing:
+        if not found:
             return "unchanged"
         client.call(
             "POST",
@@ -134,7 +137,7 @@ def sync(client: Client, branch: str) -> str:
         return "created"
     issue = listing[0]
     number = issue["number"]
-    if not failing:
+    if not found:
         client.call(
             "PATCH",
             f"/repos/{client.repository}/issues/{number}",

@@ -44,8 +44,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # v2.6.0 reports Scorecard v5.7.0; scripts/validate_scorecard_json.py pins
-      # that release, so a bump here needs the pin and its fixture revalidated.
+      # v2.6.0 reports Scorecard v5.7.0, recorded in BUNDLED in
+      # .github/workflow-tests/test_scorecard_workflow.py beside this pin. A bump
+      # here needs that record, the pin in scripts/validate_scorecard_json.py and
+      # its fixture revalidated, or the pull-request gate fails.
       - name: "Run analysis"
         uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
         with:

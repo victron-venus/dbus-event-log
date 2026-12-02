@@ -1,11 +1,27 @@
 """Keep OpenSSF publication compatible and GitHub upload fail closed."""
 
+import importlib.util
+import re
 import unittest
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+SCORECARD_PIN = re.compile(
+    r"uses:[ \t]+ossf/scorecard-action@([0-9a-f]{40})[ \t]+#[ \t]*(v\d+\.\d+\.\d+)[ \t]*$",
+    re.MULTILINE,
+)
+# Each scorecard-action release bundles one Scorecard release, and the completeness
+# guard is revalidated against exactly that release. Renovate maintains the inline
+# release comment that selects the entry here, so an automatic bump is checked by
+# this test as well as by the guard it changes on main.
+BUNDLED = {
+    "v2.6.0": {
+        "version": "v5.7.0",
+        "commit": "d7552fb3cdc05e9f6426177d3328887304fce554",
+    },
+}
 ALLOWED = {
     "actions/checkout",
     "actions/upload-artifact",
@@ -13,6 +29,44 @@ ALLOWED = {
     "ossf/scorecard-action",
     "step-security/harden-runner",
 }
+
+
+def guard_release():
+    """Load the Scorecard release the completeness guard accepts."""
+    spec = importlib.util.spec_from_file_location(
+        "validate_scorecard_json", ROOT / "scripts/validate_scorecard_json.py"
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Cannot load the Scorecard completeness guard")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.VERSION
+
+
+def validate_bundled_release(source, guard):
+    """Require the guard's release to be the one the pinned action bundles."""
+    pins = SCORECARD_PIN.findall(source)
+    if len(pins) != 1:
+        raise ValueError(
+            "Expected one scorecard-action step pinned to a commit SHA with an "
+            "inline release comment"
+        )
+    action = pins[0][1]
+    if action not in BUNDLED:
+        raise ValueError(
+            f"No Scorecard release recorded for scorecard-action {action}; read "
+            "that release's notes, scan a repository with it, then record the "
+            "bundled release in BUNDLED and scripts/validate_scorecard_json.py"
+        )
+    bundles = BUNDLED[action]
+    if guard != bundles:
+        raise ValueError(
+            "scorecard-action "
+            f"{action} bundles Scorecard {bundles['version']} ({bundles['commit']}) "
+            f"but the guard pins {guard.get('version')} ({guard.get('commit')}); "
+            "revalidate the guard and its fixture against the bundled release first"
+        )
+    return bundles
 
 
 def validate(workflow):
@@ -69,6 +123,42 @@ class ScorecardWorkflowTests(unittest.TestCase):
 
     def test_publishing_and_guarded_upload_contract(self):
         validate(self.workflow)
+
+    def test_pinned_action_bundles_the_release_the_guard_accepts(self):
+        source = (ROOT / ".github/workflows/scorecards.yml").read_text()
+        self.assertEqual(validate_bundled_release(source, guard_release()), guard_release())
+
+    def test_unrecorded_action_bump_names_the_next_step(self):
+        source = (ROOT / ".github/workflows/scorecards.yml").read_text()
+        bumped = SCORECARD_PIN.sub(lambda pin: pin[0].replace(pin[2], "v2.7.0"), source)
+        with self.assertRaisesRegex(
+            ValueError, r"No Scorecard release recorded for scorecard-action v2\.7\.0"
+        ):
+            validate_bundled_release(bumped, guard_release())
+
+    def test_guard_pin_disagreeing_with_the_action_release_fails(self):
+        source = (ROOT / ".github/workflows/scorecards.yml").read_text()
+        previous = {
+            "version": "v5.6.0",
+            "commit": "61e84743356275f6ffca23b1b2f2cb945e19eb96",
+        }
+        with self.assertRaisesRegex(ValueError, "revalidate the guard"):
+            validate_bundled_release(source, previous)
+
+    def test_mutable_or_uncommented_action_reference_is_rejected(self):
+        source = (ROOT / ".github/workflows/scorecards.yml").read_text()
+        cases = {
+            "moving tag": SCORECARD_PIN.sub("uses: ossf/scorecard-action@v2.6.0", source),
+            "moving comment": SCORECARD_PIN.sub(
+                lambda pin: pin[0].split(" #")[0] + "  # main", source
+            ),
+        }
+        for label, moving in cases.items():
+            with (
+                self.subTest(case=label),
+                self.assertRaisesRegex(ValueError, "inline release comment"),
+            ):
+                validate_bundled_release(moving, guard_release())
 
     def test_custom_run_in_publishing_job_is_rejected(self):
         self.workflow["jobs"]["scorecard"]["steps"].append({"run": "python3 guard.py"})

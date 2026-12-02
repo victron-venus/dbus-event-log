@@ -45,7 +45,11 @@ updates in these independent units remain automatic.
 
 A `scorecard-action` update also changes the Scorecard release that the action
 reports, which `scripts/validate_scorecard_json.py` pins to the release it was
-revalidated against. Revalidate that pin and the fixture in
+revalidated against. Record the bundled release in `BUNDLED` in
+`.github/workflow-tests/test_scorecard_workflow.py`, keyed by the inline release
+comment on the pinned revision, and revalidate the pin and the fixture in
 `tests/test_validate_scorecard_json.py` against the new action's output in the
-same change, otherwise the guard rejects every scan and the code-scanning
-upload stops.
+same change. Those workflow tests compare the pinned comment with `BUNDLED` and
+`BUNDLED` with the guard, so a bump that skips any of the three fails the
+pull-request gate before it reaches `main`. Without the revalidation the guard
+rejects every scan and the code-scanning upload stops.

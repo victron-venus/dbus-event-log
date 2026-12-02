@@ -6,10 +6,12 @@
 
 - keep one tracking issue listing the workflows that failed, or have no
   completed run, on `main`, closed once none remains, so a red default branch is
-  noticed without watching the Actions tab. The issue is rendered from the runs
-  the API reports, and the workflow tests keep the watched workflows equal to
-  those that trigger themselves on `main`; the triage script ships in the source
-  distribution with the tests that load it.
+  noticed without watching the Actions tab. A manual dispatch resyncs it without
+  a commit. The issue is rendered from the runs the API reports, and the workflow
+  tests keep the watched workflows equal to those that trigger themselves on
+  `main`, counting push and schedule but not manual dispatch as such a trigger;
+  the triage script ships in the source distribution with the tests that load
+  it.
 - fail the pull-request gate when the pinned `ossf/scorecard-action` release is
   not the Scorecard release the completeness guard expects, so an automatic
   action bump cannot reach `main` before the guard and its fixture are

@@ -10,6 +10,10 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "main-failure-triage.yml"
+# Push and schedule start a run by themselves. workflow_dispatch does not: a
+# manual run picks its own ref and never fires unless someone asks, so it must
+# not add its workflow to the watched list.
+AUTOMATIC = ("push", "schedule")
 SPEC = importlib.util.spec_from_file_location(
     "main_failure_triage", ROOT / "scripts/main_failure_triage.py"
 )
@@ -27,6 +31,16 @@ def load(name: str) -> dict[str, Any]:
     )
 
 
+def runs_by_itself(triggers: dict[str, Any]) -> bool:
+    """Whether one workflow's triggers start a run on the default branch unasked."""
+    push = triggers.get("push")
+    branches = push.get("branches") if isinstance(push, dict) else None
+    pushed = push is not None and (
+        branches is None or "main" in (branches if isinstance(branches, list) else [branches])
+    )
+    return pushed or "schedule" in triggers
+
+
 def default_branch_workflows() -> set[str]:
     """Name every workflow that runs on the default branch by itself."""
     names = set()
@@ -34,14 +48,7 @@ def default_branch_workflows() -> set[str]:
         if path.name == NAME:
             continue
         document = load(path.name)
-        triggers = document.get("on") or {}
-        push = triggers.get("push")
-        branches = push.get("branches") if isinstance(push, dict) else None
-        scheduled = triggers.get("schedule") is not None
-        pushed = push is not None and (
-            branches is None or "main" in (branches if isinstance(branches, list) else [branches])
-        )
-        if scheduled or pushed:
+        if runs_by_itself(document.get("on") or {}):
             names.add(document["name"])
     return names
 
@@ -54,10 +61,23 @@ class DefaultBranchTriageTests(unittest.TestCase):
         self.assertEqual(watched, default_branch_workflows())
         self.assertEqual(watched, set(TRIAGE.WATCHED))
 
-    def test_runs_only_on_completed_default_branch_runs(self) -> None:
+    def test_manual_runs_are_not_default_branch_triggers(self) -> None:
+        self.assertFalse(runs_by_itself({"workflow_dispatch": {}}))
+        self.assertFalse(runs_by_itself({"workflow_dispatch": {}, "pull_request": {}}))
+        self.assertFalse(runs_by_itself({"push": {"branches": ["release"]}}))
+        self.assertTrue(runs_by_itself({"push": {}, "workflow_dispatch": {}}))
+        self.assertTrue(runs_by_itself({"schedule": [{"cron": "0 0 * * *"}]}))
+
+    def test_a_manual_run_resyncs_without_making_it_watched(self) -> None:
         document = load(NAME)
-        self.assertEqual(list(document["on"]), ["workflow_run"])
-        trigger = document["on"]["workflow_run"]
+        self.assertEqual(set(document["on"]), {"workflow_dispatch", "workflow_run"})
+        self.assertFalse(runs_by_itself(document["on"]))
+        self.assertNotIn(document["name"], default_branch_workflows())
+        self.assertNotIn(document["name"], TRIAGE.WATCHED)
+
+    def test_runs_on_completed_default_branch_runs(self) -> None:
+        trigger = load(NAME)["on"]["workflow_run"]
+        self.assertEqual(trigger["workflows"], list(TRIAGE.WATCHED))
         self.assertEqual(trigger["branches"], ["main"])
         self.assertEqual(trigger["types"], ["completed"])
 

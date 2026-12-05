@@ -29,7 +29,7 @@ jobs:
 
   ci:
     name: CI
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@f482ec0d39807db73de4b3913b3ccc5f855f47d3 # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@53886319e9b76f38db26e6257d19c4f3a7c7547b # main
     with:
       use-uv-lock: true
       dependency-extras: "dev"

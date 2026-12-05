@@ -3,13 +3,15 @@
 The body is rendered from the latest completed run of each watched workflow, so
 it needs no stored state: a passing run drops its row, and the issue closes when
 nothing is failing. Every completed run of a watched workflow triggers a resync,
-and a daily schedule covers an event that never arrived.
+and a daily schedule covers an event that never arrived. The issue's label is
+created when the repository does not have it yet.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
@@ -19,6 +21,8 @@ from typing import Any, TypeAlias
 API_ROOT = "https://api.github.com"
 TITLE = "Default branch workflow failures"
 LABEL = "default-branch-failure"
+LABEL_COLOR = "b60205"
+LABEL_DESCRIPTION = "A watched workflow is failing on the default branch"
 FAILURES = frozenset({"failure", "startup_failure", "timed_out"})
 # This workflow is absent on purpose: it resyncs on a schedule itself, so watching
 # it would make one failing resync queue another instead of reporting a failure.
@@ -55,12 +59,41 @@ class Client:
             headers={
                 "Accept": "application/vnd.github+json",
                 "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
-        with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310
-            body: bytes = response.read()
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310
+                body: bytes = response.read()
+        except urllib.error.HTTPError as error:
+            raise ApiError(error.code, error.read().decode(errors="replace")) from error
         return json.loads(body) if body else None
+
+
+class ApiError(RuntimeError):
+    """A GitHub API response the caller handles instead of a traceback."""
+
+    def __init__(self, status: int, body: str) -> None:
+        """Keep the status and body of the rejected request."""
+        super().__init__(f"{status}: {body}")
+        self.status = status
+        self.body = body
+
+
+def ensure_label(client: Client) -> None:
+    """Create the tracking label unless the repository already has it."""
+    path = f"/repos/{client.repository}/labels/{urllib.parse.quote(LABEL)}"
+    try:
+        client.call("GET", path, None)
+    except ApiError as error:
+        if error.status != 404:
+            raise
+        client.call(
+            "POST",
+            f"/repos/{client.repository}/labels",
+            {"name": LABEL, "color": LABEL_COLOR, "description": LABEL_DESCRIPTION},
+        )
 
 
 def problems(client: Client, branch: str) -> list[Problem]:
@@ -133,6 +166,7 @@ def sync(client: Client, branch: str) -> str:
     if not listing:
         if not found:
             return "unchanged"
+        ensure_label(client)
         client.call(
             "POST",
             f"/repos/{client.repository}/issues",

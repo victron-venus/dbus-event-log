@@ -1,10 +1,14 @@
 """Exercise the default-branch failure tracking issue."""
 
 import importlib.util
+import json
 import sys
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from threading import Thread
+from typing import Any, cast
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -42,9 +46,12 @@ class Recorder:
         self.responses = list(responses)
 
     def __call__(self, method: str, path: str, payload: dict[str, Any] | None) -> Any:
-        """Return the next canned response for one recorded request."""
+        """Return the next canned response, or raise the next canned error."""
         self.calls.append((method, path, payload))
-        return self.responses.pop(0) if self.responses else {}
+        response = self.responses.pop(0) if self.responses else {}
+        if isinstance(response, BaseException):
+            raise response
+        return response
 
     def payload(self, index: int) -> dict[str, Any]:
         """Return the payload of one recorded request."""
@@ -52,6 +59,15 @@ class Recorder:
         if recorded is None:
             raise AssertionError("Request has no payload")
         return recorded
+
+
+def label_absent() -> tuple[Any, ...]:
+    """Return the canned responses of a repository that lacks the tracking label."""
+    return (
+        TRIAGE.ApiError(404, "Not Found"),
+        {"name": TRIAGE.LABEL},
+        {"number": 8},
+    )
 
 
 def api(*responses: Any) -> tuple[Any, Recorder]:
@@ -132,17 +148,59 @@ class SyncTests(unittest.TestCase):
         return [{"number": 7, "body": body}]
 
     def test_opens_the_issue_when_absent(self) -> None:
-        client = self.client(listing(*TRIAGE.WATCHED), runs(), runs("success"), [])
+        client = self.client(listing(*TRIAGE.WATCHED), runs(), runs("success"), [], *label_absent())
         self.assertEqual(TRIAGE.sync(client, "main"), "created")
-        payload = self.recorder.payload(4)
+        self.assertEqual(
+            [f"{method} {path}" for method, path, _ in self.recorder.calls[4:]],
+            [
+                f"GET /repos/o/r/labels/{TRIAGE.LABEL}",
+                "POST /repos/o/r/labels",
+                "POST /repos/o/r/issues",
+            ],
+        )
+        payload = self.recorder.payload(6)
         self.assertEqual(payload["title"], "Default branch workflow failures")
-        self.assertEqual(payload["labels"], ["default-branch-failure"])
+        self.assertEqual(payload["labels"], [TRIAGE.LABEL])
         self.assertIn(f"| {TRIAGE.WATCHED[0]} | failure |", payload["body"])
 
     def test_opens_the_issue_for_a_workflow_with_no_completed_run(self) -> None:
-        client = self.client(listing(*TRIAGE.WATCHED), runs(None), runs("success"), [])
+        client = self.client(
+            listing(*TRIAGE.WATCHED), runs(None), runs("success"), [], *label_absent()
+        )
         self.assertEqual(TRIAGE.sync(client, "main"), "created")
-        self.assertIn(f"| {TRIAGE.WATCHED[0]} | {UNRUN} |", self.recorder.payload(4)["body"])
+        self.assertIn(f"| {TRIAGE.WATCHED[0]} | {UNRUN} |", self.recorder.payload(6)["body"])
+
+    def test_creates_the_tracking_label_with_the_issue(self) -> None:
+        client = self.client(listing(*TRIAGE.WATCHED), runs(), runs("success"), [], *label_absent())
+        TRIAGE.sync(client, "main")
+        payload = self.recorder.payload(5)
+        self.assertEqual(
+            (payload["name"], payload["color"], payload["description"]),
+            (TRIAGE.LABEL, TRIAGE.LABEL_COLOR, TRIAGE.LABEL_DESCRIPTION),
+        )
+
+    def test_reuses_a_label_the_repository_already_has(self) -> None:
+        client = self.client(
+            listing(*TRIAGE.WATCHED),
+            runs(),
+            runs("success"),
+            [],
+            {"name": TRIAGE.LABEL},
+            {"number": 8},
+        )
+        self.assertEqual(TRIAGE.sync(client, "main"), "created")
+        self.assertEqual([method for method, _, _ in self.recorder.calls[4:]], ["GET", "POST"])
+
+    def test_propagates_a_label_lookup_that_is_not_a_missing_label(self) -> None:
+        client = self.client(
+            listing(*TRIAGE.WATCHED),
+            runs(),
+            runs("success"),
+            [],
+            TRIAGE.ApiError(403, "Forbidden"),
+        )
+        with self.assertRaises(TRIAGE.ApiError):
+            TRIAGE.sync(client, "main")
 
     def test_refreshes_a_stale_body(self) -> None:
         client = self.client(listing(*TRIAGE.WATCHED), runs(), runs("success"), self.open_issue())
@@ -173,6 +231,168 @@ class SyncTests(unittest.TestCase):
         client = self.client(listing(*TRIAGE.WATCHED), runs("success"), runs("success"), [])
         self.assertEqual(TRIAGE.sync(client, "main"), "unchanged")
         self.assertEqual(len(self.recorder.calls), 4)
+
+
+class Stub:
+    """Hold the state one GitHub stub serves and keeps."""
+
+    def __init__(self) -> None:
+        """Start with no conclusions, labels or issues."""
+        self.conclusions: dict[str, str] = {}
+        self.labels: set[str] = set()
+        self.label_posts = 0
+        self.issues: dict[int, dict[str, Any]] = {}
+
+
+class GithubStub(BaseHTTPRequestHandler):
+    """Serve the endpoints the triage script uses, keeping the issue it is given."""
+
+    stub: Stub
+
+    def log_message(self, *args: Any) -> None:
+        """Stay quiet; the tests assert on responses, not on the request log."""
+
+    def send(self, status: int, payload: Any) -> None:
+        """Answer one request with JSON."""
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def payload(self) -> dict[str, Any]:
+        """Read the JSON object a write request carries."""
+        length = int(self.headers.get("Content-Length") or 0)
+        read = json.loads(self.rfile.read(length) or b"{}")
+        if not isinstance(read, dict):
+            raise ValueError("Write body is not an object")
+        return read
+
+    def route(self, method: str) -> None:
+        """Answer one request the way GitHub would."""
+        path = self.path.partition("?")[0]
+        if method != "GET" and self.headers.get("Content-Type") != "application/json":
+            self.send(415, {"message": "Unsupported Media Type"})
+        elif method == "GET" and path == "/repos/o/r/actions/workflows":
+            self.send(
+                200,
+                {
+                    "workflows": [
+                        {"id": index, "name": name} for index, name in enumerate(TRIAGE.WATCHED, 1)
+                    ]
+                },
+            )
+        elif method == "GET" and path.startswith("/repos/o/r/actions/workflows/"):
+            name = TRIAGE.WATCHED[int(path.split("/")[6]) - 1]
+            self.send(
+                200,
+                {
+                    "workflow_runs": [
+                        {
+                            "conclusion": self.stub.conclusions[name],
+                            "html_url": RUN,
+                            "head_sha": SHA,
+                        }
+                    ]
+                },
+            )
+        elif method == "GET" and path == "/repos/o/r/issues":
+            self.send(
+                200,
+                [dict(issue) for issue in self.stub.issues.values() if issue["state"] == "open"],
+            )
+        elif method == "GET" and path.startswith("/repos/o/r/labels/"):
+            name = path.rsplit("/", 1)[1]
+            if name in self.stub.labels:
+                self.send(200, {"name": name})
+            else:
+                self.send(404, {"message": "Not Found"})
+        elif method == "POST" and path == "/repos/o/r/labels":
+            read = self.payload()
+            self.stub.labels.add(str(read["name"]))
+            self.stub.label_posts += 1
+            self.send(201, read)
+        elif method == "POST" and path == "/repos/o/r/issues":
+            read = self.payload()
+            if read.get("labels") != [TRIAGE.LABEL]:
+                self.send(422, {"message": "Validation Failed"})
+                return
+            number = len(self.stub.issues) + 1
+            issue = {
+                "number": number,
+                "state": "open",
+                "title": read["title"],
+                "body": read["body"],
+            }
+            self.stub.issues[number] = issue
+            self.send(201, issue)
+        elif method == "PATCH" and path.startswith("/repos/o/r/issues/"):
+            issue = self.stub.issues[int(path.rsplit("/", 1)[1])]
+            read = self.payload()
+            issue.update({key: read[key] for key in ("body", "state") if key in read})
+            self.send(200, issue)
+        else:
+            self.send(404, {"message": "Not Found"})
+
+    def do_GET(self) -> None:
+        """Answer a read."""
+        self.route("GET")
+
+    def do_POST(self) -> None:
+        """Answer a create."""
+        self.route("POST")
+
+    def do_PATCH(self) -> None:
+        """Answer an edit."""
+        self.route("PATCH")
+
+
+class TransportTests(unittest.TestCase):
+    """Drive the real HTTP client through create, update and close."""
+
+    def setUp(self) -> None:
+        """Serve the stub on a free loopback port for one test."""
+        self.stub = Stub()
+        handler = type("StubHandler", (GithubStub,), {"stub": self.stub})
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def sync(self, *conclusions: str) -> str:
+        """Sync against the stub with the given latest conclusions on main."""
+        self.stub.conclusions = dict(zip(TRIAGE.WATCHED, conclusions, strict=True))
+        port = cast("tuple[str, int]", self.server.server_address)[1]
+        with mock.patch.object(TRIAGE, "API_ROOT", f"http://127.0.0.1:{port}"):
+            outcome: str = TRIAGE.sync(TRIAGE.Client("token", "o/r"), "main")
+        return outcome
+
+    def test_creates_the_issue_then_refreshes_and_closes_it(self) -> None:
+        self.assertEqual(self.sync("failure", "success"), "created")
+        self.assertEqual(self.stub.labels, {TRIAGE.LABEL})
+        self.assertEqual(self.stub.label_posts, 1)
+        issue = self.stub.issues[1]
+        self.assertEqual((issue["state"], issue["title"]), ("open", TRIAGE.TITLE))
+        self.assertIn(f"| {TRIAGE.WATCHED[0]} | failure |", issue["body"])
+        self.assertEqual(self.sync("failure", "failure"), "updated")
+        self.assertIn(f"| {TRIAGE.WATCHED[1]} | failure |", self.stub.issues[1]["body"])
+        self.assertEqual(self.stub.label_posts, 1)
+        self.assertEqual(self.sync("success", "success"), "closed")
+        self.assertEqual(self.stub.issues[1]["state"], "closed")
+        self.assertIn("No watched workflow is failing", self.stub.issues[1]["body"])
+        self.assertEqual(len(self.stub.issues), 1)
+
+    def test_opens_nothing_until_a_workflow_breaks(self) -> None:
+        self.assertEqual(self.sync("success", "success"), "unchanged")
+        self.assertEqual(self.stub.issues, {})
+        self.assertEqual(self.sync("failure", "success"), "created")
+        self.assertEqual(self.stub.issues[1]["state"], "open")
+
+    def test_leaves_the_issue_alone_when_the_body_is_unchanged(self) -> None:
+        self.assertEqual(self.sync("failure", "success"), "created")
+        self.assertEqual(self.sync("failure", "success"), "unchanged")
+        self.assertEqual(self.stub.label_posts, 1)
 
 
 if __name__ == "__main__":

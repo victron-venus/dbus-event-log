@@ -11,8 +11,10 @@
   rendered from the runs the API reports, and the workflow tests keep the watched
   workflows equal to those that trigger themselves on `main`, counting push and
   schedule but not manual dispatch as such a trigger, minus the resync workflow
-  itself, which is never watched; the triage script ships in the source
-  distribution with the tests that load it.
+  itself, which is never watched. It creates its label when the repository does
+  not have it yet, so the first failure cannot be rejected for an unknown label,
+  and the tests drive the real HTTP client through create, update and close. The
+  triage script ships in the source distribution with the tests that load it.
 - fail the pull-request gate when the pinned `ossf/scorecard-action` release is
   not the Scorecard release the completeness guard expects, so an automatic
   action bump cannot reach `main` before the guard and its fixture are

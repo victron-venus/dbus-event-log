@@ -13,7 +13,8 @@ from paho.mqtt.properties import Properties
 from paho.mqtt.reasoncodes import ReasonCode
 
 from dbus_event_log.config import MQTTConfig
-from dbus_event_log.models import DBusEvent
+from dbus_event_log.credentials import read_password_file
+from dbus_event_log.models import DBusEvent, EventType
 
 logger = logging.getLogger(__name__)
 
@@ -37,39 +38,60 @@ class MQTTPublisher:
         self._connected = False
 
     def connect(self) -> None:
-        """Connect to MQTT broker."""
+        """Start one nonblocking MQTT connection loop, retrying an unavailable broker."""
         if not self.config.enabled:
             logger.info("MQTT publishing disabled")
             return
+
+        if self._client is not None:
+            return
+
+        password = self.config.password
+        if self.config.password_file is not None:
+            if password is not None:
+                raise ValueError("Configure only one of MQTT password and password_file")
+            if not self.config.username:
+                raise ValueError("MQTT password_file requires a username")
+            password = read_password_file(self.config.password_file)
 
         self._client = mqtt.Client(
             client_id=self.config.client_id,
             callback_api_version=CallbackAPIVersion.VERSION2,
         )
 
-        if self.config.username and self.config.password:
-            self._client.username_pw_set(self.config.username, self.config.password)
+        if self.config.username and password:
+            self._client.username_pw_set(self.config.username, password)
 
         self._client.on_connect = self._on_connect
         self._client.on_disconnect = self._on_disconnect
         self._client.on_publish = self._on_publish
 
         try:
-            self._client.connect(self.config.host, self.config.port, keepalive=60)
+            self._client.reconnect_delay_set(min_delay=1, max_delay=30)
+            self._client.connect_async(self.config.host, self.config.port, keepalive=60)
             self._client.loop_start()
             logger.info("MQTT client connecting to %s:%s", self.config.host, self.config.port)
         except Exception as e:  # pylint: disable=broad-exception-caught
-            # A broker failure must not terminate the independent D-Bus event recorder.
-            logger.error("Failed to connect to MQTT broker: %s", e)
-            self._client = None
+            # Broker failure must not terminate the recorder. Exception prose may
+            # include credentials or payloads, so log only its type.
+            logger.error("Failed to connect to MQTT broker (%s)", type(e).__name__)
+            self.disconnect()
 
     def disconnect(self) -> None:
         """Disconnect from MQTT broker."""
-        if self._client:
-            self._client.loop_stop()
-            self._client.disconnect()
-            self._client = None
-            self._connected = False
+        client = self._client
+        if client:
+            try:
+                client.disconnect()
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                logger.error("Failed to disconnect MQTT client cleanly (%s)", type(e).__name__)
+            try:
+                client.loop_stop()
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                logger.error("Failed to stop MQTT client loop cleanly (%s)", type(e).__name__)
+            finally:
+                self._client = None
+                self._connected = False
             logger.info("MQTT client disconnected")
 
     def _on_connect(
@@ -114,6 +136,12 @@ class MQTTPublisher:
         """Publish event to MQTT topic."""
         if not self._client or not self._connected:
             return
+        if not self.config.publish_method_events and event.event_type in (
+            EventType.METHOD_CALL,
+            EventType.METHOD_RETURN,
+            EventType.ERROR,
+        ):
+            return
 
         service_path = event.service_name.replace(".", "/")
         member = event.member or "unknown"
@@ -129,7 +157,7 @@ class MQTTPublisher:
             )
         except Exception as e:  # pylint: disable=broad-exception-caught
             # A broker failure must not terminate the independent D-Bus event recorder.
-            logger.error("Failed to publish MQTT message: %s", e)
+            logger.error("Failed to publish MQTT message (%s)", type(e).__name__)
 
     def publish_batch(self, events: list[DBusEvent]) -> None:
         """Publish multiple events to MQTT."""

@@ -2,7 +2,9 @@
   "validation_workflows": [
     "ci.yml",
     "release-security.yml",
-    "codeql.yml"
+    "codeql.yml",
+    "dependency-review.yml",
+    "container-repeatability.yml"
   ],
   "artifact_pattern": "release-assets*",
   "local_checks": [
@@ -73,6 +75,41 @@
         "value": "package"
       }
     ],
-    "toolkit_revision": "5671b9a05817576a8ae6bd69cacfb3202c60ad0a"
+    "toolkit_revision": "688ee41ea25424cb4793df36be4d3f7636a30219",
+    "required_build_receipts": [
+      "release-inputs-package.json",
+      "release-inputs-signature.json"
+    ]
+  },
+  "single_entry_ci": true,
+  "release_notes": "CHANGELOG.md",
+  "toolkit_revision": "688ee41ea25424cb4793df36be4d3f7636a30219",
+  "sign_releases": true,
+  "detached_provenance": [
+    {
+      "image": "dbus-event-log-container.oci.tar",
+      "sidecar": "dbus-event-log-container.provenance.json",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
+    }
+  ],
+  "fuzzing": {
+    "toolkit_ref": "815827a27674ca813f66757fbdba2ac60e729e26"
+  },
+  "change_scope": {
+    "documentation_paths": [
+      "GOVERNANCE.md",
+      "ROADMAP.md"
+    ],
+    "required_paths": [
+      "CHANGELOG.md",
+      "README.md"
+    ],
+    "always_validate_workflows": [
+      "release-security.yml",
+      "codeql.yml"
+    ]
   }
 }

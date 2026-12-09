@@ -1,15 +1,15 @@
 """Event models for dbus-event-log."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
 # Bump when DBusEvent fields, MQTT topic layout, or SQLite schema change.
 # Subscribers and storage backends gate migrations on this.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class EventType(StrEnum):
@@ -30,6 +30,7 @@ class SignalType(StrEnum):
 
     SIGNAL = "signal"
     PROPERTIES_CHANGED = "PropertiesChanged"
+    ITEMS_CHANGED = "ItemsChanged"
     INTERFACES_ADDED = "InterfacesAdded"
     INTERFACES_REMOVED = "InterfacesRemoved"
     NAME_OWNER_CHANGED = "NameOwnerChanged"
@@ -38,13 +39,10 @@ class SignalType(StrEnum):
 class DBusEvent(BaseModel):
     """Represents a captured D-Bus event."""
 
-    model_config = ConfigDict(
-        populate_by_name=True,
-        json_encoders={datetime: datetime.isoformat, UUID: str},
-    )
+    model_config = ConfigDict(populate_by_name=True)
 
     id: UUID = Field(default_factory=uuid4)
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
     event_type: EventType
     service_name: str
     object_path: str
@@ -60,6 +58,11 @@ class DBusEvent(BaseModel):
     error_message: str | None = None
     state_from: str | None = None
     state_to: str | None = None
+
+    @field_serializer("timestamp", when_used="json")
+    def serialize_timestamp(self, value: datetime) -> str:
+        """Preserve the documented ISO timestamp representation in Pydantic 2."""
+        return value.isoformat()
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""

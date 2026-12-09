@@ -2,44 +2,71 @@ name: CI
 
 on:
   workflow_call:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
 
 permissions:
   contents: read
 
 
 jobs:
+  base-image-preflight:
+    name: Base image preflight
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
+    timeout-minutes: 5
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Reject base image and snapshot version skew
+        run: python3 scripts/base_image_preflight.py
+
   ci:
     name: CI
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@bb5ac32a58c40a529f021516476cd13744099f73
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@815827a27674ca813f66757fbdba2ac60e729e26 # main
     with:
-      python-version: '3.11'
+      use-uv-lock: true
+      dependency-extras: "dev"
+      build-dependency-group: build
+      python-version: '3.12'
+      coverage-threshold: 80
+      test-args: tests/ .github/workflow-tests/ .github/release-tests/
 
   build:
     name: Build
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
     needs: ci
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - name: Install uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "latest"
+          version: "0.13.4"
       - name: Install dependencies
-        run: uv sync --extra dev
+        run: |
+          uv sync --locked --only-group build --no-install-workspace --no-install-local --no-build
+          uv sync --locked --extra dev --group build --no-build-isolation
       - name: Build package
-        run: uv build
+        run: |
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export SOURCE_DATE_EPOCH
+          .venv/bin/python -m build --no-isolation
+          .venv/bin/python -m build --no-isolation --wheel --outdir /tmp/dbus-event-log-repeat
+          cmp dist/*.whl /tmp/dbus-event-log-repeat/*.whl
       - name: Test the source distribution
         run: |
           .venv/bin/python - <<'PY'
@@ -66,38 +93,91 @@ jobs:
               )
           PY
       - name: Upload artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
 
+    timeout-minutes: 30
   docker:
-    name: Docker
-    runs-on: ubuntu-latest
-    needs: build
+    name: Native container packaging
+    needs:
+      - build
+      - base-image-preflight
+    # Release runs exercise this exact adapter after validation with the allocated plan.
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    uses: ./.github/workflows/native-container-check.yml
+
+  build-flags:
+    name: Native compiler flags (${{ matrix.arch }})
+    needs:
+      - ci
+      - base-image-preflight
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
     steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      - name: Audit outbound calls on the supported community runner
+        if: ${{ matrix.arch == 'amd64' }}
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
-      - name: Build image
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
-          context: .
-          load: true
-          push: false
-          tags: |
-            ghcr.io/victron-venus/dbus-event-log:ci
-            ghcr.io/victron-venus/dbus-event-log:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Verify monitoring on an isolated session bus
+          persist-credentials: false
+      - name: Set up native container builder
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Verify real compiler and linker inputs
+        env:
+          NATIVE_PLATFORM: ${{ matrix.platform }}
+        run: python3 tests/native_build_flags.py --platform "$NATIVE_PLATFORM" --output build-flag-evidence
+      - name: Verify native APT hash, size, redirect and package fallback behavior
+        env:
+          NATIVE_PLATFORM: ${{ matrix.platform }}
+        shell: bash
         run: |
-          docker run --rm \
-            --mount "type=bind,source=$PWD/tests/smoke_monitor.py,target=/tmp/smoke_monitor.py,readonly" \
-            --entrypoint dbus-run-session \
-            ghcr.io/victron-venus/dbus-event-log:${{ github.sha }} \
-            -- python /tmp/smoke_monitor.py
+          set -euo pipefail
+          image="$(awk '$1 == "FROM" { print $2 }' Dockerfile)"
+          [[ "$image" =~ ^python:3\.14-slim@sha256:[0-9a-f]{64}$ ]]
+          container="apt-fallback-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ matrix.arch }}"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          timeout --signal=TERM --kill-after=10s 14m docker run --rm --init \
+            --name "$container" --platform "$NATIVE_PLATFORM" \
+            --cpus=1 --memory=768m --pids-limit=128 --security-opt=no-new-privileges \
+            --mount "type=bind,src=$PWD/docker/install-system-deps.py,dst=/source/install-system-deps.py,readonly" \
+            --mount "type=bind,src=$PWD/tests/native_apt_fallback.py,dst=/source/native_apt_fallback.py,readonly" \
+            --mount "type=bind,src=$PWD/docker/debian.sources,dst=/etc/apt/sources.list.d/debian.sources,readonly" \
+            "$image" python -B /source/native_apt_fallback.py \
+            | tee build-flag-evidence/apt-fallback.log
+      - name: Confirm the recorded base image package versions
+        env:
+          NATIVE_PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$(awk '$1 == "FROM" { print $2 }' Dockerfile)"
+          [[ "$image" =~ ^python:3\.14-slim@sha256:[0-9a-f]{64}$ ]]
+          docker run --rm --init --platform "$NATIVE_PLATFORM" \
+            --security-opt=no-new-privileges \
+            --mount "type=bind,src=$PWD/tests/base_image_packages.py,dst=/source/base_image_packages.py,readonly" \
+            --mount "type=bind,src=$PWD/docker/base-image-packages.json,dst=/source/base-image-packages.json,readonly" \
+            "$image" python -B /source/base_image_packages.py /source/base-image-packages.json \
+            | tee build-flag-evidence/base-image-packages.log
+      - name: Upload native flag proof and failure logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-build-flags-${{ matrix.arch }}
+          path: build-flag-evidence/
+          if-no-files-found: error
+          retention-days: 30

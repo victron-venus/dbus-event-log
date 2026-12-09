@@ -4,7 +4,9 @@ import asyncio
 import csv
 import json
 import logging
+import signal
 import sys
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -18,7 +20,7 @@ from dbus_event_log.config import Config, get_config, set_config
 from dbus_event_log.models import EventType
 from dbus_event_log.monitor import DBusMonitor
 from dbus_event_log.mqtt_publisher import AsyncMQTTPublisher
-from dbus_event_log.storage import SQLiteStorage, get_storage
+from dbus_event_log.storage import SQLiteStorage, TimescaleDBStorage, get_storage
 
 console = Console()
 config = get_config()
@@ -63,40 +65,69 @@ def setup_logging() -> None:
 )
 @click.option("--verbose", "-v", is_flag=True, help="Enable verbose logging")
 def cli(config_path: str | None, verbose: bool) -> None:
-    """D-Bus Event Log - Audit log for D-Bus commands and inverter state transitions."""
+    """Temporary D-Bus troubleshooting capture, query and export."""
     global config  # pylint: disable=global-statement
     # Keep the CLI configuration aligned with the shared factory configuration.
     if config_path:
         config = Config.from_yaml(Path(config_path))
         set_config(config)
+    setup_logging()
     if verbose:
         logging.getLogger().setLevel(logging.DEBUG)
-    setup_logging()
 
 
 @cli.command()
-def monitor() -> None:
-    """Start monitoring D-Bus events."""
-    asyncio.run(_run_monitor())
+@click.option(
+    "--duration",
+    type=click.IntRange(min=1),
+    default=900,
+    show_default=True,
+    help="Stop capture after this many seconds; not a continuous service.",
+)
+@click.option(
+    "--capture-methods",
+    is_flag=True,
+    help="Also capture method calls/replies; requires BecomeMonitor permission.",
+)
+def monitor(duration: int, capture_methods: bool) -> None:
+    """Record a bounded troubleshooting session; stop early with Ctrl+C or SIGTERM."""
+    if capture_methods:
+        config.dbus.capture_methods = True
+    try:
+        asyncio.run(_run_monitor(duration))
+    except RuntimeError as error:
+        raise click.ClickException(str(error)) from error
 
 
-async def _run_monitor() -> None:
-    """Run the D-Bus monitor."""
+async def _run_monitor(duration: float = 900) -> None:
+    """Stop on deadline/SIGINT/SIGTERM, drain accepted writes, then disconnect MQTT."""
     publisher = AsyncMQTTPublisher(config.mqtt)
     dbus_monitor = DBusMonitor(event_handler=publisher.publish)
+    loop = asyncio.get_running_loop()
+    stopped = asyncio.Event()
+    deadline = loop.time() + duration
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(signum, stopped.set)
 
     try:
         await publisher.start()
         await dbus_monitor.start()
-        while True:
-            await asyncio.sleep(1)
-    except KeyboardInterrupt:
-        console.print("\nShutting down...")
+        logger = logging.getLogger(__name__)
+        logger.warning("Temporary capture: stop within %s seconds; monitor free storage", duration)
+        while not stopped.is_set() and loop.time() < deadline:
+            dbus_monitor.raise_if_failed()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stopped.wait(), timeout=min(0.2, deadline - loop.time()))
     finally:
         try:
             await dbus_monitor.stop()
         finally:
-            await publisher.stop()
+            try:
+                await publisher.stop()
+            finally:
+                for signum in (signal.SIGINT, signal.SIGTERM):
+                    loop.remove_signal_handler(signum)
+        dbus_monitor.raise_if_failed()
 
 
 @cli.command()
@@ -139,16 +170,30 @@ def query(
     end_time = _parse_time(until) if until else None
     etype = EventType(event_type) if event_type else None
 
-    events = storage.query(
-        start_time=start_time,
-        end_time=end_time,
-        service=service,
-        event_type=etype,
-        limit=limit,
-        offset=offset,
-    )
+    filters: dict[str, Any] = {
+        "start_time": start_time,
+        "end_time": end_time,
+        "service": service,
+        "event_type": etype,
+        "limit": limit,
+        "offset": offset,
+    }
+    if isinstance(storage, TimescaleDBStorage):
+        events = asyncio.run(_query_timescale(storage, filters))
+    else:
+        events = storage.query(**filters)
 
-    _output_events(events, output_format, output)  # type: ignore[arg-type]
+    _output_events(events, output_format, output)
+
+
+async def _query_timescale(
+    storage: TimescaleDBStorage, filters: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Create, use and close the database pool within one CLI event loop."""
+    try:
+        return await storage.query(**filters)
+    finally:
+        await storage.close()
 
 
 @cli.command()
@@ -306,7 +351,8 @@ def _output_events(events: list[dict[str, Any]], fmt: str, output: str | None) -
             Path(output).write_text(data, encoding="utf-8")
             console.print(f"Written to {output}")
         else:
-            console.print(data)
+            # JSON is a machine-readable stream: never wrap text or interpret markup.
+            click.echo(data)
     elif fmt == "csv":
         if not events:
             console.print("No events to output")
@@ -334,7 +380,7 @@ def _output_events(events: list[dict[str, Any]], fmt: str, output: str | None) -
         table.add_column("Args", style="white", max_width=40)
 
         for event in events:
-            ts = event.get("timestamp", "")[:19]
+            ts = str(event.get("timestamp", ""))[:19]
             args_str = str(event.get("arguments", ""))[:40]
             table.add_row(
                 ts,

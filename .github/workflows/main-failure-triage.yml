@@ -1,0 +1,48 @@
+# Record a red default branch in the issue tracker instead of the Actions tab.
+# Every workflow that triggers itself on main is listed here, and
+# .github/workflow-tests/test_default_branch_triage.py keeps the list complete.
+# The daily schedule and a manual run resync the issue when a workflow_run event
+# never arrived, such as during an outage; both always read the default branch,
+# whatever ref a manual run is dispatched from. This workflow is deliberately
+# absent from its own watched list: it resyncs on a schedule, so watching it
+# would make a failing resync queue more resyncs.
+name: Default branch failure triage
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch: {}
+  workflow_run:
+    workflows:
+      - Release pipeline
+      - Scorecard supply-chain security
+    branches:
+      - main
+    types:
+      - completed
+
+concurrency:
+  group: default-branch-failure-triage
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  triage:
+    name: Update the tracking issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - name: Check out the dispatched ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Open, refresh or close the tracking issue
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/main_failure_triage.py

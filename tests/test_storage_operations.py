@@ -215,6 +215,22 @@ def test_query_formats_and_empty_results(
         assert "No events" in empty.output
 
 
+def test_query_json_stdout_preserves_arbitrary_event_text(
+    event_store: SQLiteStorage,
+    storage_cli: CliRunner,
+) -> None:
+    """Long values, terminal markup and Unicode remain valid, unchanged JSON."""
+    values = ["[red]literal[/red]", "a" * 180, "Привет", "line one\nline two"]
+    selected = event(2, "battery")
+    selected.arguments = values
+    event_store.insert(selected)
+    result = storage_cli.invoke(cli_module.cli, ["query", "--format", "json"])
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.output)
+    assert len(rows) == 1
+    assert json.loads(rows[0]["arguments"]) == values
+
+
 @pytest.mark.parametrize("output_format", ["json", "csv"])
 def test_query_output_file_and_export_empty_json(
     event_store: SQLiteStorage,
@@ -329,7 +345,7 @@ async def test_timescale_pool_schema_insert_and_close(
     item = event(1, "battery")
     await storage.insert(item)
     await storage.insert_batch([event(2, "solar"), event(3, "battery")])
-    create_pool.assert_awaited_once_with("postgresql://unused/test")
+    create_pool.assert_awaited_once_with("postgresql://unused/test", ssl="verify-full")
     schema = connection.execute.await_args_list[0].args[0]
     assert "create_hypertable('events', 'timestamp'" in schema
     first_insert = connection.execute.await_args_list[1].args
@@ -347,6 +363,191 @@ async def test_timescale_pool_schema_insert_and_close(
     assert storage._pool is None
     await storage.close()
     pool.close.assert_awaited_once()
+
+
+async def test_timescale_concurrent_start_creates_one_ready_pool(
+    timescale_driver: tuple[TimescaleDBStorage, MagicMock, AsyncMock, MagicMock],
+) -> None:
+    """A first-event burst shares one pool and waits until its schema is usable."""
+    storage, connection, create_pool, _ = timescale_driver
+    connecting, connected = asyncio.Event(), asyncio.Event()
+    initializing, ready = asyncio.Event(), asyncio.Event()
+    pools: list[MagicMock] = []
+
+    async def create(_dsn: str, **_kwargs: object) -> MagicMock:
+        candidate = MagicMock()
+        candidate.acquire.return_value.__aenter__.return_value = connection
+        candidate.close = AsyncMock()
+        pools.append(candidate)
+        connecting.set()
+        await connected.wait()
+        return candidate
+
+    async def initialize(_sql: str) -> None:
+        initializing.set()
+        await ready.wait()
+
+    create_pool.side_effect = create
+    connection.execute.side_effect = initialize
+    tasks = [asyncio.create_task(storage._get_pool()) for _ in range(20)]
+    try:
+        await asyncio.wait_for(connecting.wait(), timeout=2)
+        connected.set()
+        await asyncio.wait_for(initializing.wait(), timeout=2)
+        assert create_pool.await_count == 1
+        assert not any(task.done() for task in tasks)
+        # Arriving after the driver connects must still wait for schema setup.
+        tasks.append(asyncio.create_task(storage._get_pool()))
+        await asyncio.sleep(0)
+        assert not tasks[-1].done()
+        ready.set()
+        assert await asyncio.gather(*tasks) == [pools[0]] * 21
+        assert connection.execute.await_count == 1
+        await storage.close()
+        pools[0].close.assert_awaited_once()
+    finally:
+        connected.set()
+        ready.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_timescale_schema_failure_closes_pool_and_allows_retry(
+    timescale_driver: tuple[TimescaleDBStorage, MagicMock, AsyncMock, MagicMock],
+) -> None:
+    """A pool with an incomplete schema is never cached or reused after failure."""
+    storage, connection, create_pool, pool = timescale_driver
+    replacement = MagicMock()
+    replacement.acquire.return_value.__aenter__.return_value = connection
+    replacement.close = AsyncMock()
+    create_pool.side_effect = [pool, replacement]
+    connection.execute.side_effect = RuntimeError("schema unavailable")
+    with pytest.raises(RuntimeError, match="schema unavailable"):
+        await storage._get_pool()
+    pool.close.assert_awaited_once()
+    assert storage._pool is None
+    connection.execute.side_effect = None
+    assert await storage._get_pool() is replacement
+    assert create_pool.await_count == 2
+    await storage.close()
+    pool.close.assert_awaited_once()
+    replacement.close.assert_awaited_once()
+
+
+async def test_timescale_canceled_initializer_closes_candidate_and_waiter_retries(
+    timescale_driver: tuple[TimescaleDBStorage, MagicMock, AsyncMock, MagicMock],
+) -> None:
+    """Canceling schema setup releases its pool and does not poison queued events."""
+    storage, connection, create_pool, pool = timescale_driver
+    replacement = MagicMock()
+    replacement.acquire.return_value.__aenter__.return_value = connection
+    replacement.close = AsyncMock()
+    create_pool.side_effect = [pool, replacement]
+    started = asyncio.Event()
+
+    async def initialize(_sql: str) -> None:
+        if not started.is_set():
+            started.set()
+            await asyncio.Event().wait()
+
+    connection.execute.side_effect = initialize
+    creator = asyncio.create_task(storage._get_pool())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    waiter = asyncio.create_task(storage._get_pool())
+    creator.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await creator
+    assert await asyncio.wait_for(waiter, timeout=2) is replacement
+    pool.close.assert_awaited_once()
+    replacement.close.assert_not_awaited()
+    assert create_pool.await_count == 2
+    assert connection.execute.await_count == 2
+    await storage.close()
+    replacement.close.assert_awaited_once()
+
+
+async def test_timescale_canceled_waiter_does_not_cancel_initialization(
+    timescale_driver: tuple[TimescaleDBStorage, MagicMock, AsyncMock, MagicMock],
+) -> None:
+    """A canceled follower neither closes the creator's pool nor interrupts its schema."""
+    storage, connection, create_pool, pool = timescale_driver
+    started, ready = asyncio.Event(), asyncio.Event()
+
+    async def initialize(_sql: str) -> None:
+        started.set()
+        await ready.wait()
+
+    connection.execute.side_effect = initialize
+    creator = asyncio.create_task(storage._get_pool())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        waiter = asyncio.create_task(storage._get_pool())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert not creator.done()
+        pool.close.assert_not_awaited()
+        ready.set()
+        assert await creator is pool
+        create_pool.assert_awaited_once()
+        await storage.close()
+        pool.close.assert_awaited_once()
+    finally:
+        ready.set()
+        await asyncio.gather(creator, return_exceptions=True)
+
+
+# Explicit connection, schema and close barriers keep each race phase deterministic.
+# pylint: disable-next=too-many-locals
+async def test_timescale_close_waits_for_creation_and_serializes_reopening(
+    timescale_driver: tuple[TimescaleDBStorage, MagicMock, AsyncMock, MagicMock],
+) -> None:
+    """Close waits for an unpublished pool; new users wait for retirement to finish."""
+    storage, connection, create_pool, pool = timescale_driver
+    replacement = MagicMock()
+    replacement.acquire.return_value.__aenter__.return_value = connection
+    replacement.close = AsyncMock()
+    create_pool.side_effect = [pool, replacement]
+    started, ready = asyncio.Event(), asyncio.Event()
+    closing, closed = asyncio.Event(), asyncio.Event()
+
+    async def initialize(_sql: str) -> None:
+        started.set()
+        await ready.wait()
+
+    async def close() -> None:
+        closing.set()
+        await closed.wait()
+
+    connection.execute.side_effect = initialize
+    pool.close.side_effect = close
+    creator = asyncio.create_task(storage._get_pool())
+    tasks = [creator]
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        retirement = asyncio.create_task(storage.close())
+        tasks.append(retirement)
+        await asyncio.sleep(0)
+        assert not retirement.done()
+        pool.close.assert_not_awaited()
+        ready.set()
+        assert await creator is pool
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        reopening = asyncio.create_task(storage._get_pool())
+        tasks.append(reopening)
+        await asyncio.sleep(0)
+        assert not reopening.done()
+        create_pool.assert_awaited_once()
+        closed.set()
+        await retirement
+        assert await reopening is replacement
+        assert create_pool.await_count == 2
+        await storage.close()
+        replacement.close.assert_awaited_once()
+    finally:
+        ready.set()
+        closed.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def test_timescale_query_binds_filters_and_empty_batch_does_not_connect(
@@ -371,7 +572,14 @@ async def test_timescale_query_binds_filters_and_empty_batch_does_not_connect(
     assert "service_name ILIKE $3" in sql
     assert "event_type = $4" in sql
     assert "LIMIT $5 OFFSET $6" in sql
-    assert parameters == ["2024-01-01", "2024-01-02", "%battery%", "error", 2, 3]
+    assert parameters == [
+        datetime(2024, 1, 1, tzinfo=UTC),
+        datetime(2024, 1, 2, tzinfo=UTC),
+        "%battery%",
+        "error",
+        2,
+        3,
+    ]
     await storage.query()
     sql, *parameters = connection.fetch.await_args.args
     assert "WHERE" not in sql
@@ -384,30 +592,49 @@ def test_timescale_requires_explicit_dsn() -> None:
         TimescaleDBStorage(StorageConfig(backend="timescaledb", timescaledb_dsn=None))
 
 
+@pytest.mark.parametrize("configured_level", ["INFO", "WARNING"])
+@pytest.mark.parametrize("verbose", [False, True])
 def test_cli_config_file_selects_real_database(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    configured_level: str,
+    verbose: bool,
 ) -> None:
-    """Load configuration through Click and resolve its actual configured SQLite backend."""
+    """Load the configured database and let verbose override only the current invocation."""
     database = tmp_path / "configured.db"
     configured = SQLiteStorage(StorageConfig(sqlite_path=database))
     configured.insert(event(1, "configured-battery"))
     config_path = tmp_path / "settings.yaml"
-    config_path.write_text(f"storage:\n  sqlite_path: {database}\nlogging:\n  format: console\n")
+    config_path.write_text(
+        f"storage:\n  sqlite_path: {database}\n"
+        f"logging:\n  format: console\n  level: {configured_level}\n"
+    )
     monkeypatch.setattr(cli_module, "config", cli_module.config)
     root = logging.getLogger()
-    monkeypatch.setattr(root, "handlers", list(root.handlers))
-    monkeypatch.setattr(root, "level", root.level)
+    original_handlers = root.handlers
+    original_level = root.level
     original_config = get_config()
     try:
-        result = CliRunner().invoke(
-            cli_module.cli, ["--config", str(config_path), "--verbose", "stats"]
+        runner = CliRunner()
+        args = ["--config", str(config_path)]
+        if verbose:
+            args.append("--verbose")
+        result = runner.invoke(cli_module.cli, [*args, "stats"])
+        assert result.exit_code == 0, result.output
+        assert "configured-battery (1)" in result.output
+        assert cli_module.config.storage.sqlite_path == database
+        assert root.getEffectiveLevel() == (
+            logging.DEBUG if verbose else getattr(logging, configured_level)
         )
+        assert cli_module.config.logging.level == configured_level
+
+        following_result = runner.invoke(cli_module.cli, ["stats"])
+        assert following_result.exit_code == 0, following_result.output
+        assert root.getEffectiveLevel() == getattr(logging, configured_level)
     finally:
         set_config(original_config)
-    assert result.exit_code == 0, result.output
-    assert "configured-battery (1)" in result.output
-    assert cli_module.config.storage.sqlite_path == database
+        root.handlers = original_handlers
+        root.setLevel(original_level)
 
 
 def test_storage_factory_selects_timescale_without_connecting(
@@ -474,15 +701,18 @@ async def test_monitor_cli_wires_events_and_always_drains_before_publisher(
         stop=operation("publisher.stop"),
         publish=AsyncMock(),
     )
-    monitor = SimpleNamespace(start=operation("monitor.start"), stop=operation("monitor.stop"))
+    monitor = SimpleNamespace(
+        start=operation("monitor.start"),
+        stop=operation("monitor.stop"),
+        raise_if_failed=MagicMock(side_effect=asyncio.CancelledError if not failure else None),
+    )
     publisher_factory = MagicMock(return_value=publisher)
     monitor_factory = MagicMock(return_value=monitor)
     monkeypatch.setattr(cli_module, "AsyncMQTTPublisher", publisher_factory)
     monkeypatch.setattr(cli_module, "DBusMonitor", monitor_factory)
-    monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError))
 
     with pytest.raises(RuntimeError if failure else asyncio.CancelledError):
-        await cli_module._run_monitor()
+        await cli_module._run_monitor(duration=0.001)
 
     publisher_factory.assert_called_once_with(cli_module.config.mqtt)
     monitor_factory.assert_called_once_with(event_handler=publisher.publish)
@@ -495,12 +725,20 @@ async def test_monitor_cli_wires_events_and_always_drains_before_publisher(
 def test_cleanup_deletes_using_configured_retention_and_reports_count(
     event_store: SQLiteStorage,
     storage_cli: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CLI cleanup applies configured days and retains newer committed records."""
+    """CLI cleanup crosses a month boundary and retains newer committed records."""
+
+    class MonthStart(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> "MonthStart":
+            return cls(2024, 3, 1, 12, tzinfo=tz)
+
+    monkeypatch.setattr(storage_module, "datetime", MonthStart)
     event_store.config.retention_days = 7
     old, recent = event(1, "old"), event(2, "recent")
-    old.timestamp = datetime.now(UTC) - timedelta(days=8)
-    recent.timestamp = datetime.now(UTC) - timedelta(days=6)
+    old.timestamp = MonthStart.now(UTC) - timedelta(days=8)
+    recent.timestamp = MonthStart.now(UTC) - timedelta(days=6)
     event_store.insert_batch([old, recent])
     result = storage_cli.invoke(cli_module.cli, ["cleanup", "--yes"])
     assert result.exit_code == 0, result.output
@@ -513,3 +751,131 @@ def test_cleanup_deletes_using_configured_retention_and_reports_count(
     result = storage_cli.invoke(cli_module.cli, ["cleanup", "--days", "-1", "--yes"])
     assert result.exit_code != 0
     assert event_store.count() == 1
+
+
+def test_sqlite_hostile_filter_is_literal_data(event_store: SQLiteStorage) -> None:
+    """SQL-looking service values neither broaden filters nor execute statements."""
+    hostile = "x' OR 1=1; DROP TABLE events; --"
+    expected = event(1, hostile)
+    event_store.insert_batch([expected, event(2, "ordinary")])
+    assert [row["id"] for row in event_store.query(service=hostile)] == [str(expected.id)]
+    assert event_store.count(service=hostile) == 1
+    assert event_store.count() == 2
+
+
+async def test_timescale_hostile_filters_stay_outside_sql(
+    timescale_driver: tuple[TimescaleDBStorage, MagicMock, AsyncMock, MagicMock],
+) -> None:
+    """The driver receives hostile filter content only as bound parameters."""
+    storage, connection, _, _ = timescale_driver
+    hostile = "x' OR 1=1; DROP TABLE events; --"
+    await storage.query(start_time="2024-01-01", end_time="2024-01-02", service=hostile)
+    sql, *parameters = connection.fetch.await_args.args
+    assert hostile not in sql
+    assert parameters == [
+        datetime(2024, 1, 1, tzinfo=UTC),
+        datetime(2024, 1, 2, tzinfo=UTC),
+        f"%{hostile}%",
+        1000,
+        0,
+    ]
+    assert "timestamp >= $1" in sql and "timestamp <= $2" in sql
+    assert "service_name ILIKE $3" in sql and "LIMIT $4 OFFSET $5" in sql
+
+
+@pytest.mark.parametrize("field", ["start_time", "end_time"])
+async def test_timescale_rejects_invalid_timestamp_before_connecting(
+    timescale_driver: tuple[TimescaleDBStorage, MagicMock, AsyncMock, MagicMock],
+    field: str,
+) -> None:
+    """Invalid timestamp text never reaches a database or a driver codec."""
+    storage, _connection, create_pool, _pool = timescale_driver
+    with pytest.raises(ValueError, match="Invalid isoformat"):
+        hostile = "x' OR 1=1; DROP TABLE events; --"
+        if field == "start_time":
+            await storage.query(start_time=hostile)
+        else:
+            await storage.query(end_time=hostile)
+    create_pool.assert_not_awaited()
+
+
+@pytest.mark.parametrize("output_format", ["table", "json", "csv"])
+def test_timescale_cli_awaits_query_and_closes_pool(
+    timescale_driver: tuple[TimescaleDBStorage, MagicMock, AsyncMock, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+    output_format: str,
+) -> None:
+    """The real CLI/storage path handles driver timestamps and one event-loop lifetime."""
+    storage, connection, create_pool, pool = timescale_driver
+    loops = []
+
+    async def fetch(_sql: str, *parameters: object) -> list[dict[str, object]]:
+        loops.append(asyncio.get_running_loop())
+        assert parameters == (
+            datetime(2024, 1, 1, tzinfo=UTC),
+            datetime(2024, 1, 2, tzinfo=UTC),
+            "%battery%",
+            "error",
+            2,
+            3,
+        )
+        return [
+            {
+                "timestamp": datetime(2024, 1, 1, 12, tzinfo=UTC),
+                "service_name": "battery",
+                "event_type": "error",
+            }
+        ]
+
+    async def close() -> None:
+        loops.append(asyncio.get_running_loop())
+
+    connection.fetch.side_effect = fetch
+    pool.close.side_effect = close
+    monkeypatch.setattr(cli_module, "get_storage", lambda: storage)
+    monkeypatch.setattr(cli_module, "setup_logging", lambda: None)
+    result = CliRunner().invoke(
+        cli_module.cli,
+        [
+            "query",
+            "--format",
+            output_format,
+            "--since",
+            "2024-01-01",
+            "--until",
+            "2024-01-02T02:00:00+02:00",
+            "--service",
+            "battery",
+            "--type",
+            "error",
+            "--limit",
+            "2",
+            "--offset",
+            "3",
+        ],
+    )
+    assert result.exit_code == 0, result.exception
+    assert "battery" in result.output and "2024-01-01" in result.output
+    create_pool.assert_awaited_once()
+    connection.fetch.assert_awaited_once()
+    pool.close.assert_awaited_once()
+    assert len(loops) == 2 and loops[0] is loops[1] and loops[0].is_closed()
+    assert storage._pool is None
+
+
+def test_timescale_cli_closes_pool_after_query_error(
+    timescale_driver: tuple[TimescaleDBStorage, MagicMock, AsyncMock, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed query cannot leave the driver's pool attached to a closed CLI loop."""
+    storage, connection, _create_pool, pool = timescale_driver
+    connection.fetch.side_effect = RuntimeError("test query failure")
+    monkeypatch.setattr(cli_module, "get_storage", lambda: storage)
+    monkeypatch.setattr(cli_module, "setup_logging", lambda: None)
+    result = CliRunner().invoke(cli_module.cli, ["query", "--format", "json"])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, RuntimeError)
+    assert str(result.exception) == "test query failure"
+    connection.fetch.assert_awaited_once()
+    pool.close.assert_awaited_once()
+    assert storage._pool is None

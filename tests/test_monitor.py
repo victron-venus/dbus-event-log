@@ -12,6 +12,7 @@ import pytest
 
 from dbus_event_log import monitor as monitor_module
 from dbus_event_log.config import Config, DBusConfig, StorageConfig
+from dbus_event_log.method_capture import MethodCapture
 from dbus_event_log.models import DBusEvent, EventType, SignalType
 from dbus_event_log.monitor import DBusMonitor
 from dbus_event_log.storage import SQLiteStorage
@@ -64,7 +65,7 @@ async def test_start_discovers_matching_services_and_stop_cancels(
     await monitor.start()
     assert monitor._running
     calls = bus.subscribe.call_args_list
-    assert len(calls) == 7
+    assert len(calls) == 9
     assert {call.kwargs["sender"] for call in calls} == {
         "com.victronenergy.battery",
         "org.example.Exact",
@@ -78,10 +79,73 @@ async def test_start_discovers_matching_services_and_stop_cancels(
         subscription.unsubscribe.assert_called_once()
 
 
+async def test_method_consumer_waits_for_transport_close(
+    monitor_environment: tuple[DBusMonitor, MagicMock, Config, SQLiteStorage],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Do not abandon messages arriving while stop awaits maintenance/transport closure."""
+    monitor, _, config, storage = monitor_environment
+    capture = MethodCapture(config.dbus, ":1.99")
+    capture.connection = MagicMock()
+    event = DBusEvent(
+        event_type=EventType.METHOD_CALL,
+        service_name="com.victronenergy.test",
+        object_path="/Settings/Limit",
+        member="SetValue",
+    )
+    buffered: list[DBusEvent] = []
+
+    def poll() -> list[DBusEvent]:
+        batch = buffered.copy()
+        buffered.clear()
+        return batch
+
+    monkeypatch.setattr(capture, "poll", poll)
+    monitor._method_capture = capture
+    consumer = asyncio.create_task(monitor._dispatch_methods())
+    try:
+        await asyncio.sleep(0.02)
+        assert not consumer.done(), "Consumer exited before its transport was closed"
+        buffered.append(event)
+        async with asyncio.timeout(1):
+            while not storage.query(event_type=EventType.METHOD_CALL):
+                await asyncio.sleep(0.01)
+        capture.connection = None
+        await asyncio.wait_for(consumer, timeout=1)
+        monitor.raise_if_failed()
+    finally:
+        capture.connection = None
+        await monitor.stop()
+
+
+async def test_failed_method_start_releases_library_resources(
+    monitor_environment: tuple[DBusMonitor, MagicMock, Config, SQLiteStorage],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A denied method monitor cannot leave an unexpected signal recorder running."""
+    monitor, bus, config, _ = monitor_environment
+    config.dbus.capture_methods = True
+    bus.con = SimpleNamespace(get_unique_name=lambda: ":1.99")
+    capture = MagicMock()
+    capture.start.side_effect = RuntimeError("BecomeMonitor denied")
+    monkeypatch.setattr(monitor_module, "MethodCapture", lambda *_args: capture)
+    with pytest.raises(RuntimeError, match="BecomeMonitor denied"):
+        await monitor.start()
+    assert not monitor._running
+    assert not monitor._subscriptions
+    assert monitor._dispatch_task is None
+    assert monitor._maintenance_task is None
+    assert monitor._storage_executor is None
+    assert monitor._method_capture is None
+    capture.stop_capture.assert_called_once()
+    capture.close.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ("name", "kind"),
     [
         ("PropertiesChanged", SignalType.PROPERTIES_CHANGED),
+        ("ItemsChanged", SignalType.ITEMS_CHANGED),
         ("InterfacesAdded", SignalType.INTERFACES_ADDED),
         ("InterfacesRemoved", SignalType.INTERFACES_REMOVED),
     ],
@@ -158,6 +222,126 @@ async def test_name_owner_callback_records_transition(
     assert event["event_type"] == kind.value
     assert event["source_unique_name"] == (old or new)
     assert json.loads(event["arguments"]) == ["com.victronenergy.battery", old, new]
+
+
+async def test_late_matching_service_signals_are_captured(
+    monitor_environment: tuple[DBusMonitor, MagicMock, Config, SQLiteStorage],
+) -> None:
+    """A service appearing after discovery must contribute its later signals."""
+    monitor, bus, _, storage = monitor_environment
+    bus.dbus.ListNames.return_value = []
+    await monitor.start()
+    try:
+        owner_callback = next(
+            call.kwargs["signal_fired"]
+            for call in bus.subscribe.call_args_list
+            if call.kwargs["signal"] == "NameOwnerChanged"
+        )
+        owner_callback(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            ("com.victronenergy.battery.late", "", ":1.42"),
+        )
+        await asyncio.gather(*monitor._event_tasks)
+        callbacks = [
+            call.kwargs
+            for call in bus.subscribe.call_args_list
+            if call.kwargs["sender"] == "com.victronenergy.battery.late"
+        ]
+        assert len(callbacks) == 4
+        callback = next(c["signal_fired"] for c in callbacks if c["signal"] == "PropertiesChanged")
+        callback(
+            ":1.42", "/Dc/0/Voltage", "com.victronenergy.BusItem", "PropertiesChanged", (52.4,)
+        )
+        await asyncio.gather(*monitor._event_tasks)
+        events = storage.query()
+        assert {event["member"] for event in events} == {"NameOwnerChanged", "PropertiesChanged"}
+        assert all(event["service_name"] == "com.victronenergy.battery.late" for event in events)
+    finally:
+        await monitor.stop()
+
+
+async def test_owner_watch_precedes_discovery(
+    monitor_environment: tuple[DBusMonitor, MagicMock, Config, SQLiteStorage],
+) -> None:
+    """An appearance racing with startup discovery has an installed owner watch."""
+    monitor, bus, _, _ = monitor_environment
+    watched_at_discovery: list[bool] = []
+
+    def discover() -> list[str]:
+        watched_at_discovery.append(
+            bool(bus.subscribe.call_args_list)
+            and bus.subscribe.call_args_list[0].kwargs["signal"] == "NameOwnerChanged"
+        )
+        return []
+
+    bus.dbus.ListNames.side_effect = discover
+    await monitor.start()
+    await monitor.stop()
+    assert watched_at_discovery == [True]
+
+
+async def test_late_subscription_does_not_wait_for_slow_storage(
+    monitor_environment: tuple[DBusMonitor, MagicMock, Config, SQLiteStorage],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow event sink cannot delay the new service's signal subscription."""
+    monitor, bus, _, _ = monitor_environment
+    monitor._running = True
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def insert(_event: DBusEvent) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(monitor, "storage", SimpleNamespace(insert=insert))
+    task = asyncio.create_task(
+        monitor._handle_name_owner_change("com.victronenergy.battery", "", ":1.5")
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        assert bus.subscribe.call_count == 4
+    finally:
+        release.set()
+        await task
+        await monitor.stop()
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new", "running", "expected"),
+    [
+        ("com.victronenergy.battery", "", ":1.5", True, 4),
+        ("com.victronenergy.battery", ":1.5", ":1.6", True, 4),
+        ("org.example.Exact", "", ":1.5", True, 4),
+        ("org.example.ExactExtra", "", ":1.5", True, 0),
+        ("org.example.Unrelated", "", ":1.5", True, 0),
+        ("com.victronenergy.battery", ":1.5", "", True, 0),
+        ("com.victronenergy.battery", "", ":1.5", False, 0),
+    ],
+)
+# Each argument is one independent dimension of the ownership transition matrix.
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
+async def test_owner_changes_only_subscribe_active_matching_services_once(
+    monitor_environment: tuple[DBusMonitor, MagicMock, Config, SQLiteStorage],
+    name: str,
+    old: str,
+    new: str,
+    running: bool,
+    expected: int,
+) -> None:
+    """Exact/prefix matching, replacement and shutdown preserve subscription ownership."""
+    monitor, bus, config, _ = monitor_environment
+    config.dbus.services.extend(["org.example.Exact", "com.victronenergy.battery*"])
+    monitor._running = running
+    for _ in range(2):
+        await monitor._handle_name_owner_change(name, old, new)
+    assert bus.subscribe.call_count == expected
+    subscriptions = list(monitor._subscriptions.values())
+    await monitor.stop()
+    for subscription in subscriptions:
+        subscription.unsubscribe.assert_called_once()
 
 
 async def test_async_storage_is_awaited_for_both_event_paths(

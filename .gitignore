@@ -63,3 +63,20 @@ bandit-results.json
 .release-plan.json
 .release-inputs.json
 release-assets/
+# Intermediate native platform artifacts
+native-container-amd64/
+native-container-arm64/
+native-inputs/
+
+# Independent container repeatability evidence
+cold-*/
+container-repeatability.json
+
+# Isolated RC fuzz runtime and local libFuzzer diagnostics
+.fuzz-venv/
+crash-*
+timeout-*
+oom-*
+A*S.md
+
+AGENTS.md

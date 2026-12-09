@@ -1,5 +1,6 @@
 """Storage layer for dbus-event-log."""
 
+import asyncio
 import fcntl
 import json
 import re
@@ -12,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, unquote, urlsplit
 
 if TYPE_CHECKING:
     import asyncpg
@@ -22,6 +24,7 @@ else:
         asyncpg = None  # type: ignore[assignment]
 
 from dbus_event_log.config import StorageConfig, get_config
+from dbus_event_log.credentials import read_password_file
 from dbus_event_log.models import SCHEMA_VERSION, DBusEvent, EventType
 
 
@@ -29,11 +32,25 @@ def _utc_timestamp(value: str) -> str | None:
     """Compare legacy naive UTC and offset-aware timestamps at microsecond precision."""
     try:
         timestamp = datetime.fromisoformat(value)
-    except (TypeError, ValueError):
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=UTC)
+        return timestamp.astimezone(UTC).isoformat(timespec="microseconds")
+    except (TypeError, ValueError, OverflowError):
         return None  # Preserve malformed legacy rows rather than guessing their age.
-    if timestamp.tzinfo is None:
-        timestamp = timestamp.replace(tzinfo=UTC)
-    return timestamp.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _sqlite_query_timestamp(value: str) -> str:
+    """Normalize a filter without silently accepting an unknown or unrepresentable instant."""
+    timestamp = _utc_timestamp(value)
+    if timestamp is None:
+        raise ValueError("Invalid timestamp: expected an ISO timestamp representable in UTC")
+    return timestamp
+
+
+def _query_timestamp(value: str) -> datetime:
+    """Give asyncpg an aware timestamp; legacy timezone-less filters mean UTC."""
+    timestamp = datetime.fromisoformat(value)
+    return timestamp.replace(tzinfo=UTC) if timestamp.tzinfo is None else timestamp
 
 
 class SQLiteStorage:
@@ -91,7 +108,88 @@ class SQLiteStorage:
                 "INSERT OR IGNORE INTO schema_version (version) VALUES (?)",
                 (SCHEMA_VERSION,),
             )
+            # Version 2 adds event values/metadata, without changing SQL columns.
+            # Keep a single current marker when reopening a version 1 database.
+            conn.execute("DELETE FROM schema_version WHERE version < ?", (SCHEMA_VERSION,))
             conn.commit()
+            self._init_timestamp_index(conn)
+
+    def _init_timestamp_index(self, conn: sqlite3.Connection) -> None:
+        """Atomically add a rebuildable time index without changing the events table."""
+        conn.execute("BEGIN IMMEDIATE")
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'event_timestamps'"
+        ).fetchone()
+        if not exists:
+            # Use individual statements: executescript would commit the migration early.
+            conn.execute("""
+                CREATE TABLE event_timestamps (
+                    event_id TEXT PRIMARY KEY NOT NULL,
+                    utc_timestamp TEXT,
+                    dirty INTEGER NOT NULL DEFAULT 1
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX idx_event_timestamps_order
+                ON event_timestamps(utc_timestamp DESC, event_id DESC)
+            """)
+            conn.execute("""
+                CREATE INDEX idx_event_timestamps_dirty
+                ON event_timestamps(event_id) WHERE dirty = 1
+            """)
+            # SQL-only triggers let old versions and raw SQLite writers invalidate
+            # derived data without registering any application-defined function.
+            conn.execute("""
+                CREATE TRIGGER events_timestamp_insert AFTER INSERT ON events BEGIN
+                    DELETE FROM event_timestamps WHERE event_id = NEW.id;
+                    INSERT INTO event_timestamps(event_id)
+                        SELECT NEW.id WHERE NEW.id IS NOT NULL;
+                END
+            """)
+            conn.execute("""
+                CREATE TRIGGER events_timestamp_update AFTER UPDATE OF id, timestamp
+                ON events BEGIN
+                    DELETE FROM event_timestamps WHERE event_id = OLD.id OR event_id = NEW.id;
+                    INSERT INTO event_timestamps(event_id)
+                        SELECT NEW.id WHERE NEW.id IS NOT NULL;
+                END
+            """)
+            conn.execute("""
+                CREATE TRIGGER events_timestamp_delete AFTER DELETE ON events BEGIN
+                    DELETE FROM event_timestamps WHERE event_id = OLD.id;
+                END
+            """)
+            conn.execute("""
+                INSERT INTO event_timestamps(event_id) SELECT id FROM events WHERE id IS NOT NULL
+            """)
+        self._refresh_timestamps(conn)
+        conn.commit()
+
+    @staticmethod
+    def _refresh_timestamps(conn: sqlite3.Connection) -> None:
+        """Normalize only pending rows in bounded batches within the caller's transaction."""
+        while True:
+            rows = conn.execute("""
+                SELECT event_timestamps.event_id, events.timestamp
+                FROM event_timestamps JOIN events ON events.id = event_timestamps.event_id
+                WHERE event_timestamps.dirty = 1 LIMIT 512
+            """).fetchall()
+            if not rows:
+                return
+            conn.executemany(
+                "UPDATE event_timestamps SET utc_timestamp = ?, dirty = 0 WHERE event_id = ?",
+                [(_utc_timestamp(row["timestamp"]), row["event_id"]) for row in rows],
+            )
+
+    def _prepare_timestamp_query(self, conn: sqlite3.Connection) -> bool:
+        """Keep refresh and read atomic against external writers; preserve legacy NULL IDs."""
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM events WHERE id IS NULL LIMIT 1").fetchone():
+            # Model-generated IDs are UUIDs, but old raw writers could store NULL.
+            # Preserve these rows with the original scan rather than silently omit them.
+            return False
+        self._refresh_timestamps(conn)
+        return True
 
     @contextmanager
     def _locked(self) -> Generator[None, None, None]:
@@ -159,6 +257,7 @@ class SQLiteStorage:
                     event.state_to,
                 ),
             )
+            self._refresh_timestamps(conn)
             conn.commit()
 
     def insert_batch(self, events: list[DBusEvent]) -> None:
@@ -204,6 +303,7 @@ class SQLiteStorage:
                     for e in events
                 ],
             )
+            self._refresh_timestamps(conn)
             conn.commit()
 
     # Public query filters are shared by CLI and storage backends.
@@ -218,34 +318,61 @@ class SQLiteStorage:
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         """Query events with filters."""
-        conditions = []
-        params: list[str | int] = []
+        start_time = _sqlite_query_timestamp(start_time) if start_time else None
+        end_time = _sqlite_query_timestamp(end_time) if end_time else None
+        with self._connection() as conn:
+            source, timestamp, event_id = self._timestamp_source(
+                self._prepare_timestamp_query(conn)
+            )
+            where_clause, params = self._filter_clause(
+                start_time, end_time, service, event_type, timestamp
+            )
+            # SQL fragments are fixed; all caller-supplied values use bound parameters.
+            query = f"""
+                SELECT events.* FROM {source}
+                {where_clause}
+                ORDER BY {timestamp} DESC, {event_id} DESC
+                LIMIT ? OFFSET ?
+            """  # nosec B608
+            rows = conn.execute(query, [*params, limit, offset]).fetchall()
+            conn.commit()
+            return [dict(row) for row in rows]
 
-        if start_time:
-            conditions.append("timestamp >= ?")
-            params.append(start_time)
-        if end_time:
-            conditions.append("timestamp <= ?")
-            params.append(end_time)
+    @staticmethod
+    def _timestamp_source(indexed: bool) -> tuple[str, str, str]:
+        """Use the time index as the outer loop, or preserve unsupported legacy NULL IDs."""
+        if indexed:
+            return (
+                "event_timestamps CROSS JOIN events ON events.id = event_timestamps.event_id",
+                "event_timestamps.utc_timestamp",
+                "event_timestamps.event_id",
+            )
+        return "events", "event_utc(timestamp)", "id"
+
+    @staticmethod
+    def _filter_clause(
+        start: str | None,
+        end: str | None,
+        service: str | None,
+        event_type: EventType | None,
+        timestamp: str,
+    ) -> tuple[str, list[str]]:
+        """Build shared fixed predicates for indexed and legacy query/count paths."""
+        conditions = []
+        params = []
+        if start:
+            conditions.append(f"{timestamp} >= ?")
+            params.append(start)
+        if end:
+            conditions.append(f"{timestamp} <= ?")
+            params.append(end)
         if service:
             conditions.append("service_name LIKE ?")
             params.append(f"%{service}%")
         if event_type:
             conditions.append("event_type = ?")
             params.append(event_type.value)
-
-        where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
-        query = f"""
-            SELECT * FROM events
-            {where_clause}
-            ORDER BY timestamp DESC
-            LIMIT ? OFFSET ?
-        """
-        params.extend([limit, offset])
-
-        with self._connection() as conn:
-            cursor = conn.execute(query, params)
-            return [dict(row) for row in cursor.fetchall()]
+        return " WHERE " + " AND ".join(conditions) if conditions else "", params
 
     # Keep identical explicit filter parameters across storage backends.
     # pylint: disable-next=too-many-arguments,too-many-positional-arguments
@@ -257,28 +384,18 @@ class SQLiteStorage:
         event_type: EventType | None = None,
     ) -> int:
         """Count events matching filters."""
-        conditions = []
-        params: list[str] = []
-
-        if start_time:
-            conditions.append("timestamp >= ?")
-            params.append(start_time)
-        if end_time:
-            conditions.append("timestamp <= ?")
-            params.append(end_time)
-        if service:
-            conditions.append("service_name LIKE ?")
-            params.append(f"%{service}%")
-        if event_type:
-            conditions.append("event_type = ?")
-            params.append(event_type.value)
-
-        where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
-        query = f"SELECT COUNT(*) as count FROM events {where_clause}"
-
+        start_time = _sqlite_query_timestamp(start_time) if start_time else None
+        end_time = _sqlite_query_timestamp(end_time) if end_time else None
         with self._connection() as conn:
-            cursor = conn.execute(query, params)
-            row = cursor.fetchone()
+            # Without a time predicate, count needs neither the cache nor its refresh.
+            indexed = self._prepare_timestamp_query(conn) if start_time or end_time else False
+            source, timestamp, _event_id = self._timestamp_source(indexed)
+            where_clause, params = self._filter_clause(
+                start_time, end_time, service, event_type, timestamp
+            )
+            query = f"SELECT COUNT(*) as count FROM {source} {where_clause}"  # nosec B608
+            row = conn.execute(query, params).fetchone()
+            conn.commit()
             return int(row["count"]) if row else 0
 
     def get_services(self) -> list[str]:
@@ -404,6 +521,36 @@ class SQLiteStorage:
             return archive
 
 
+def _require_explicit_tcp_host(dsn: str) -> None:
+    """Keep verified connections off asyncpg's implicit Unix-socket paths."""
+    message = (
+        "TimescaleDB verify-full requires an explicit TCP host in the DSN; "
+        "use trusted-local only for deliberately trusted local connections"
+    )
+    try:
+        parsed = urlsplit(dsn)
+    except ValueError:
+        raise ValueError(message) from None
+    # Match asyncpg's precedence and decoding boundary. Authority wins over
+    # query host, whose last nonblank value wins. Split before unquoting so an
+    # encoded comma does not accidentally become another destination.
+    authority = parsed.netloc.partition("@")[2] if "@" in parsed.netloc else parsed.netloc
+    hosts = authority or parse_qs(parsed.query).get("host", [""])[-1]
+    for host in hosts.split(","):
+        if host.startswith("["):
+            address, closing, _port = host[1:].partition("]")
+            if not closing:
+                raise ValueError(message)
+        elif host.startswith("/"):
+            address = host
+        else:
+            address = host.partition(":")[0]
+        if authority:
+            address = unquote(address)
+        if not address or address.startswith("/"):
+            raise ValueError(message)
+
+
 class TimescaleDBStorage:
     """TimescaleDB storage backend for D-Bus events."""
 
@@ -413,18 +560,67 @@ class TimescaleDBStorage:
         self.dsn = storage_config.timescaledb_dsn
         if not self.dsn:
             raise ValueError("TimescaleDB DSN not configured")
+        expected_mode = (
+            "disable" if storage_config.timescaledb_tls == "trusted-local" else "verify-full"
+        )
+        if expected_mode == "verify-full":
+            _require_explicit_tcp_host(self.dsn)
+        modes = parse_qs(urlsplit(self.dsn).query, keep_blank_values=True).get("sslmode", [])
+        if any(mode != expected_mode for mode in modes):
+            raise ValueError(
+                "TimescaleDB DSN sslmode conflicts with timescaledb_tls: use verify-full, "
+                "or explicitly select trusted-local with sslmode=disable"
+            )
+        self._ssl: str | bool = False if expected_mode == "disable" else "verify-full"
         self._pool: Any = None
+        self._pool_lock = asyncio.Lock()
+        self._validate_password_source()
+
+    def _validate_password_source(self) -> None:
+        """Fail closed instead of silently choosing between explicit credentials."""
+        if self.config.timescaledb_password_file is not None:
+            parsed = urlsplit(self.dsn or "")
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            if parsed.password is not None or "password" in query or "passfile" in query:
+                raise ValueError(
+                    "timescaledb_password_file conflicts with DSN password or passfile"
+                )
 
     async def _get_pool(self) -> Any:
-        """Get or create connection pool."""
+        """Share one initialized pool across concurrent first events."""
         if self._pool is None:
-            self._pool = await asyncpg.create_pool(self.dsn)
-            await self._init_schema()
+            async with self._pool_lock:
+                if self._pool is None:
+                    # Keep asyncpg's CA/client-certificate DSN processing while
+                    # preventing its default unauthenticated TLS/plaintext fallback.
+                    self._validate_password_source()
+                    password_file = self.config.timescaledb_password_file
+                    if password_file is None:
+                        pool = await asyncpg.create_pool(self.dsn, ssl=self._ssl)
+                    else:
+                        password = read_password_file(password_file)
+                        try:
+                            pool = await asyncpg.create_pool(
+                                self.dsn, ssl=self._ssl, password=password
+                            )
+                        except Exception:  # pylint: disable=broad-exception-caught
+                            # Driver/server diagnostics are not trusted to keep
+                            # an explicitly supplied credential confidential.
+                            raise RuntimeError(
+                                "TimescaleDB connection failed using password file; "
+                                "check server, TLS and authentication configuration"
+                            ) from None
+                    try:
+                        await self._init_schema(pool)
+                    except (Exception, asyncio.CancelledError):  # pylint: disable=broad-exception-caught
+                        # Never expose a pool whose schema setup failed or was cancelled.
+                        await pool.close()
+                        raise
+                    self._pool = pool
         return self._pool
 
-    async def _init_schema(self) -> None:
+    async def _init_schema(self, pool: Any) -> None:
         """Initialize TimescaleDB schema."""
-        pool = await self._get_pool()
         async with pool.acquire() as conn:
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS events (
@@ -520,11 +716,11 @@ class TimescaleDBStorage:
 
         if start_time:
             conditions.append(f"timestamp >= ${param_idx}")
-            params.append(start_time)
+            params.append(_query_timestamp(start_time))
             param_idx += 1
         if end_time:
             conditions.append(f"timestamp <= ${param_idx}")
-            params.append(end_time)
+            params.append(_query_timestamp(end_time))
             param_idx += 1
         if service:
             conditions.append(f"service_name ILIKE ${param_idx}")
@@ -536,12 +732,13 @@ class TimescaleDBStorage:
             param_idx += 1
 
         where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
+        # Only fixed predicates/placeholder indices are interpolated; values are bound.
         query = f"""
             SELECT * FROM events
             {where_clause}
             ORDER BY timestamp DESC
             LIMIT ${param_idx} OFFSET ${param_idx + 1}
-        """
+        """  # nosec B608 - fixed predicates and integer indices, never external values
         params.extend([limit, offset])
 
         pool = await self._get_pool()
@@ -551,9 +748,10 @@ class TimescaleDBStorage:
 
     async def close(self) -> None:
         """Close connection pool."""
-        if self._pool:
-            await self._pool.close()
-            self._pool = None
+        async with self._pool_lock:
+            if self._pool:
+                pool, self._pool = self._pool, None
+                await pool.close()
 
 
 def get_storage() -> SQLiteStorage | TimescaleDBStorage:

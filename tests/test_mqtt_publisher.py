@@ -65,7 +65,8 @@ class TestMQTTPublisher:
 
         mock_client_class.assert_called_once()
         mock_client.username_pw_set.assert_not_called()
-        mock_client.connect.assert_called_once_with("localhost", 1883, keepalive=60)
+        mock_client.connect_async.assert_called_once_with("localhost", 1883, keepalive=60)
+        mock_client.reconnect_delay_set.assert_called_once_with(min_delay=1, max_delay=30)
         mock_client.loop_start.assert_called_once()
 
     @patch("dbus_event_log.mqtt_publisher.mqtt.Client")
@@ -100,7 +101,7 @@ class TestMQTTPublisher:
         """A broker disconnect must clear state through the real Paho dispatcher."""
         publisher = MQTTPublisher(mqtt_config)
         with (
-            patch.object(mqtt.Client, "connect", return_value=mqtt.MQTT_ERR_SUCCESS),
+            patch.object(mqtt.Client, "connect_async", return_value=None),
             patch.object(mqtt.Client, "loop_start", return_value=mqtt.MQTT_ERR_SUCCESS),
         ):
             publisher.connect()
@@ -178,6 +179,32 @@ class TestAsyncMQTTPublisher:
             assert publisher._task is not None
             await publisher.stop()
             assert publisher._task.cancelled()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "event_type", [EventType.METHOD_CALL, EventType.METHOD_RETURN, EventType.ERROR]
+    )
+    @pytest.mark.parametrize("allow_methods", [False, True])
+    async def test_method_publication_requires_explicit_opt_in(
+        self, event_type: EventType, allow_methods: bool, sample_event: DBusEvent
+    ) -> None:
+        """Async and direct publishers protect command data while still publishing signals."""
+        config = MQTTConfig(publish_method_events=True) if allow_methods else MQTTConfig()
+        event = sample_event.model_copy(update={"event_type": event_type})
+        with patch("dbus_event_log.mqtt_publisher.mqtt.Client") as client_class:
+            publisher = AsyncMQTTPublisher(config)
+            await publisher.start()
+            publisher._connected = True
+            try:
+                await publisher.publish(event)
+                await publisher.publish(sample_event)
+                await publisher._queue.join()
+                assert client_class.return_value.publish.call_count == (2 if allow_methods else 1)
+                client_class.return_value.publish.reset_mock()
+                MQTTPublisher.publish(publisher, event)
+                assert client_class.return_value.publish.call_count == int(allow_methods)
+            finally:
+                await publisher.stop()
 
     @pytest.mark.asyncio
     async def test_publish_queues_event(

@@ -114,8 +114,12 @@ Example manifest:
 manifests must select an explicit installed compiler, such as `clang-18`, and
 build host-only targets with libFuzzer and address/undefined sanitizers. `setup` contains
 reviewed argument arrays for dependency installation and compilation, never shell
-fragments. Pin dependencies; for Python use a dedicated `.fuzz-venv` and a
-hash-locked requirements file. Rust targets should build with pinned cargo-fuzz
+fragments. Every argument must be a single literal token: whitespace, control
+characters, `;`, `&`, `|`, `<`, `>`, backtick, backslash and `#` are rejected before
+launch, so quote nothing and inline no shell program. Quotes, braces, `$` and the
+regex characters anchored Go selectors need (`-run=^$`, `-fuzz=^FuzzParse$`) stay
+literal and are passed through unchanged. Pin dependencies; for Python use a
+dedicated `.fuzz-venv` and a hash-locked requirements file. Rust targets should build with pinned cargo-fuzz
 and `nightly-2026-10-12`, then execute the compiled libFuzzer binary directly.
 
 JVM targets use Temurin JDK 17 and the `libfuzzer` engine with the official
@@ -196,11 +200,7 @@ python3 scripts/release_fuzz.py preflight --output /tmp/fuzz-preflight-new
 The targeted installer also exports the pinned workflow-contract dependencies.
 Native adapters with a custom CI graph run `scripts/workflow_contracts.py
 --actions-only` in an existing validator job; the full invocation additionally
-enforces the single-entry CI graph used by standard consumers. Both modes keep
-workflow YAML inside the subset the hosted run-cloud configuration check parses
-(indented block sequences, single-line scalars and flow collections, no anchors
-or aliases), so a render cannot silently reintroduce a configuration that check
-rejects.
+enforces the single-entry CI graph used by standard consumers.
 
 Use a new output directory. Add `--if-changed` only in hosted CI with its public
 repository event and complete Git history; it skips release dispatches because

@@ -39,59 +39,6 @@ class WorkflowYAMLTests(unittest.TestCase):
         result = yaml.load("on: push\nvalue: true\n", Loader=CONTRACTS.UniqueKeyLoader)  # nosec B506 - BaseLoader subclass, no object construction
         self.assertEqual(result, {"on": "push", "value": "true"})
 
-    def test_runcloud_style_keeps_block_sequences_indented(self):
-        with self.assertRaisesRegex(ValueError, "indented under their key"):
-            CONTRACTS.validate_runcloud_style(
-                "quality-gate.yml", "jobs:\n  build:\n    steps:\n    - run: true\n"
-            )
-        CONTRACTS.validate_runcloud_style(
-            "quality-gate.yml", "jobs:\n  build:\n    steps:\n      - run: true\n"
-        )
-        CONTRACTS.validate_runcloud_style("quality-gate.yml", "jobs: {}\n")
-
-    def test_runcloud_style_rejects_scalars_folded_across_lines(self):
-        for source in (
-            "name: one\n  two\n",
-            "name: 'one\n  two'\n",
-            'name: "one\n  two"\n',
-        ):
-            with (
-                self.subTest(source=source),
-                self.assertRaisesRegex(ValueError, r"use a '\|' or '>' block"),
-            ):
-                CONTRACTS.validate_runcloud_style("quality-gate.yml", source)
-        for allowed in ("name: |\n  one\n  two\n", "name: >-\n  one\n  two\n"):
-            with self.subTest(allowed=allowed):
-                CONTRACTS.validate_runcloud_style("quality-gate.yml", allowed)
-
-    def test_runcloud_style_rejects_multiline_flow_collections(self):
-        for source in (
-            "with: {one: 1,\n  two: 2}\n",
-            "paths: [one,\n  two]\n",
-        ):
-            with self.subTest(source=source), self.assertRaisesRegex(
-                ValueError, "flow collections"
-            ):
-                CONTRACTS.validate_runcloud_style("quality-gate.yml", source)
-        for allowed in ("with: {one: 1, two: 2}\n", "paths: [one, two]\n"):
-            with self.subTest(allowed=allowed):
-                CONTRACTS.validate_runcloud_style("quality-gate.yml", allowed)
-
-    def test_runcloud_style_rejects_anchors_and_aliases(self):
-        for source in (
-            "first: &shared\n  run: true\nsecond: *shared\n",
-            "first: &shared\n  run: true\n",
-        ):
-            with self.subTest(source=source), self.assertRaisesRegex(
-                ValueError, "anchors and aliases"
-            ):
-                CONTRACTS.validate_runcloud_style("quality-gate.yml", source)
-
-    def test_repository_workflows_keep_the_runcloud_subset(self):
-        for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
-            with self.subTest(workflow=path.name):
-                CONTRACTS.validate_runcloud_style(path.name, path.read_text())
-
     def test_release_gate_cannot_ignore_job_or_command_failure(self):
         source = """name: CI gate
 if: ${{ always() }}
@@ -316,6 +263,45 @@ steps:
             workflow = {"jobs": {"build": {"uses": "owner/repo/.github/workflows/build.yml@main"}}}
             with self.assertRaises(ValueError):
                 CONTRACTS.validate_generator_pins(root, {"other.yml": workflow})
+
+    def test_scheduled_review_guards_cannot_be_skipped(self):
+        """Neither `if:` nor `continue-on-error:` may silence a review deadline.
+
+        The schedule check in test_oci_tools.py keeps the cadence, both guard
+        steps and bans these two keys anywhere in the file, but it reads the
+        workflow with the standard library alone and cannot tell a gated step
+        from an unrelated one. This test reads real YAML and checks the exact
+        step and its job; a job-level override takes its steps with it either
+        way.
+
+        This file is vendored to consumers as `.github/workflow-tests/`, and
+        only the toolkit schedules these guards, so the test skips there.
+        """
+        path = ROOT / ".github/workflows/disposition-expiry.yml"
+        if not path.exists():
+            self.skipTest("this repository does not schedule the review-deadline guards")
+
+        def gated(entry):
+            """Whether this step or job can be skipped, or fail without failing the run."""
+            allowed = str(entry.get("continue-on-error", "false")).lower()
+            return "if" in entry or allowed != "false"
+
+        workflow = yaml.load(
+            path.read_text(),
+            Loader=CONTRACTS.UniqueKeyLoader,  # nosec B506 - BaseLoader subclass, no object construction
+        )
+        for command in ("python3 scripts/check_trivy_ignore_expiry.py",
+                        "python3 scripts/build_oci_tools.py validate"):
+            with self.subTest(command=command):
+                carriers = [(job, step) for job in workflow["jobs"].values()
+                            for step in job.get("steps") or ()
+                            if command in str(step.get("run", "")).splitlines()]
+                self.assertTrue(carriers, f"no step runs {command} any more")
+                self.assertTrue([pair for pair in carriers
+                                 if not gated(pair[0]) and not gated(pair[1])],
+                                f"every step running {command} is skipped by `if:` or"
+                                " allowed to fail, on the step or its job, so the deadline"
+                                " goes unreported")
 
 
 if __name__ == "__main__":

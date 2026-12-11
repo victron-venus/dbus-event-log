@@ -68,7 +68,8 @@ class ReleaseDownloadTests(unittest.TestCase):
             f"counter=pathlib.Path({str(call_index)!r})\n"
             "index=int(counter.read_text()) if counter.exists() else 0\n"
             "counter.write_text(str(index+1))\n"
-            "expected=['api','--hostname','github.com','--include','--method','GET','-H',"
+            "expected=['api','--hostname','github.com','--include','--method','GET',"
+            "'--allow-escape-sequences','-H',"
             "'Accept: application/octet-stream','--','repos/test/repo/releases/assets/1']\n"
             "if sys.argv[1:] != expected: sys.stderr.write(repr(sys.argv[1:])); raise SystemExit(97)\n"
             "if index >= len(programs): sys.stderr.write('unexpected call'); raise SystemExit(98)\n"
@@ -90,7 +91,8 @@ class ReleaseDownloadTests(unittest.TestCase):
             self.assertEqual(Path(command[0]), executable.resolve())
             self.assertTrue(Path(command[0]).is_absolute())
             self.assertEqual(command[1:], (
-                "api", "--hostname", "github.com", "--include", "--method", "GET", "-H",
+                "api", "--hostname", "github.com", "--include", "--method", "GET",
+                "--allow-escape-sequences", "-H",
                 "Accept: application/octet-stream", "--", "repos/test/repo/releases/assets/1",
             ))
             self.assertTrue(all(child.poll() is not None for child in self.children))
@@ -153,8 +155,9 @@ class ReleaseDownloadTests(unittest.TestCase):
 
     def test_short_or_wrong_digest_never_leaves_a_payload(self):
         for actual in [b"pay", b"wrong!!"]:
+            transport = self.transport(actual)
             with self.subTest(actual=actual), self.assertRaises(rc.ReleaseError):
-                self.download(self.transport(actual))
+                self.download(transport)
             self.assertFalse(self.output.exists())
 
     def test_oversized_stream_rejects_before_excess_write_and_reaps(self):
@@ -390,12 +393,13 @@ class ReleaseDownloadTests(unittest.TestCase):
         self.assertTrue(all(not reader.is_alive() for reader in readers))
 
     def test_direct_transport_cannot_bypass_expected_identity_and_budget(self):
+        github = rc.GitHub("test/repo")
         with (
             self.output.open("wb") as output,
             patch.object(rc.subprocess, "Popen") as child,
             self.assertRaises(rc.ReleaseError),
         ):
-            rc.GitHub("test/repo").download_asset("releases/assets/1", output)
+            github.download_asset("releases/assets/1", output)
         child.assert_not_called()
 
     def test_partial_eof_retry_restarts_bytes_and_keeps_failed_debit(self):
@@ -668,13 +672,14 @@ class ReleaseDownloadTests(unittest.TestCase):
             ("PUT", "contents/release-version-state.json", {"branch": "release-version-state"}),
         ]
         for method, path, body in cases:
+            github = rc.GitHub("test/repo")
             with (
                 self.subTest(method=method),
                 patch.object(rc, "run_process", return_value=self.failed_stream()) as run,
                 patch.object(rc.time, "sleep") as sleep,
                 self.assertRaises(rc.GitHubError),
             ):
-                rc.GitHub("test/repo").api(path, method, body)
+                github.api(path, method, body)
             self.assertEqual(run.call_count, 1)
             command = run.call_args.args[0]
             self.assertEqual(command[command.index("--method") + 1], method)

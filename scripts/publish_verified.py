@@ -64,8 +64,12 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKER_TRANSPORT = "docker://"
-DOCKER_HUB_HOSTS = {"docker.io", "index.docker.io", "registry-1.docker.io"}
+DOCKER_HUB_ALIAS = "index.docker.io"
+DOCKER_HUB_REFERENCE = "docker.io"
+DOCKER_HUB_HOSTS = {"docker.io", DOCKER_HUB_ALIAS, "registry-1.docker.io"}
 DOCKER_HUB_SERVER = "https://index.docker.io/v1/"
+DOCKER_CONFIG_FILE = "config.json"
+CONTAINERS_AUTH_FILE = "auth.json"
 DOCKER_CREDENTIAL_HELPER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 DOCKER_CREDENTIAL_TIMEOUT = 30
 
@@ -215,9 +219,9 @@ def docker_config():
     """Return the operator's docker client configuration when it is readable."""
     configured = os.environ.get("DOCKER_CONFIG")
     path = (
-        Path(configured) / "config.json"
+        Path(configured) / DOCKER_CONFIG_FILE
         if configured
-        else home_directory() / ".docker" / "config.json"
+        else home_directory() / ".docker" / DOCKER_CONFIG_FILE
     )
     try:
         config = json.loads(path.read_text())
@@ -232,14 +236,14 @@ def skopeo_auth_paths():
     if sys.platform == "linux":
         runtime = os.environ.get("XDG_RUNTIME_DIR")
         primary = (
-            Path(runtime) / "containers" / "auth.json"
+            Path(runtime) / "containers" / CONTAINERS_AUTH_FILE
             if runtime
-            else Path("/run") / "containers" / str(os.getuid()) / "auth.json"
+            else Path("/run") / "containers" / str(os.getuid()) / CONTAINERS_AUTH_FILE
         )
     else:
-        primary = home / ".config" / "containers" / "auth.json"
+        primary = home / ".config" / "containers" / CONTAINERS_AUTH_FILE
     configured = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
-    return [primary, configured / "containers" / "auth.json"]
+    return [primary, configured / "containers" / CONTAINERS_AUTH_FILE]
 
 
 def normalised_auth_key(key):
@@ -249,9 +253,12 @@ def normalised_auth_key(key):
         # A URL key names only the registry; any path there is legacy.
         stripped = stripped.split("/", 1)[0]
     host, _, path = stripped.partition("/")
-    if host in DOCKER_HUB_HOSTS:
-        host = "index.docker.io"
-    return host + ("/" + path.rstrip("/") if path else "")
+    path = path.rstrip("/")
+    # containers/image matches a namespace key literally against
+    # "docker.io/<namespace>"; an alias resolves only as a registry-only key.
+    if host in DOCKER_HUB_HOSTS and not path:
+        host = DOCKER_HUB_ALIAS
+    return host + ("/" + path if path else "")
 
 
 def normalised_registry(key):
@@ -262,11 +269,30 @@ def normalised_registry(key):
 def destination_auth_keys(image):
     """Return the auth keys containers/image checks, most specific first."""
     parts = image.split("/")
-    keys = [normalised_auth_key(parts[0])]
+    hub = parts[0] in DOCKER_HUB_HOSTS
+    keys = [DOCKER_HUB_REFERENCE if hub else parts[0]]
     for part in parts[1:]:
         keys.append(keys[-1] + "/" + part)
     keys.reverse()
+    if hub:
+        # A registry-only login may be stored under any Docker Hub alias.
+        keys.append(DOCKER_HUB_ALIAS)
     return keys
+
+
+def auth_file_key(key):
+    """Return the key containers/image resolves for one namespaced entry."""
+    normalised = normalised_auth_key(key)
+    host, _, path = normalised.partition("/")
+    if path and host in DOCKER_HUB_HOSTS:
+        # A namespace key is matched literally, so an alias never resolves.
+        return DOCKER_HUB_REFERENCE + "/" + path
+    return normalised
+
+
+def written_key(query, server):
+    """Return the auth key skopeo's config must carry for a helper answer."""
+    return auth_file_key(query) if "/" in normalised_auth_key(query) else server
 
 
 def inline_login_present(document, image):
@@ -293,9 +319,12 @@ def configured_helpers(document, image):
     helpers = document.get("credHelpers")
     entries = {}
     if isinstance(helpers, dict):
-        entries = {
-            normalised_auth_key(key): (value, key) for key, value in helpers.items()
-        }
+        for key, value in helpers.items():
+            normalised = auth_file_key(key)
+            # A Docker Hub login is normally keyed by its canonical server URL.
+            # Keep that entry when an alias for the same registry appears too.
+            if normalised not in entries or key == DOCKER_HUB_SERVER:
+                entries[normalised] = (value, key)
     matches = [entries[key] for key in destination_auth_keys(image) if key in entries]
     if matches:
         return matches
@@ -304,7 +333,7 @@ def configured_helpers(document, image):
         host = image.split("/", 1)[0]
         server = (
             DOCKER_HUB_SERVER
-            if normalised_registry(host) == "index.docker.io"
+            if normalised_registry(host) == DOCKER_HUB_ALIAS
             else host
         )
         return [(store, server)]
@@ -345,11 +374,14 @@ def skopeo_login(image):
         if inline_login_present(stored, image):
             return True, None, server
         for helper, query in configured_helpers(stored, image):
+            # Docker keys a registry-only login by its server URL, not by the
+            # image host, so ask for the canonical server first.
             credential = docker_helper_credentials(
-                helper, query, host, "skopeo's containers auth file"
+                helper, resolved_key(query, server), host,
+                "skopeo's containers auth file",
             )
             if credential is not None:
-                return True, credential, resolved_key(query, server)
+                return True, credential, written_key(query, server)
     return False, None, server
 
 
@@ -379,11 +411,37 @@ def docker_helper_credentials(
         credential = json.loads(result.stdout)
     except ValueError:
         return None
+    if not isinstance(credential, dict):
+        # A helper that answers valid JSON with a list, number or null has no
+        # login to hand over; report it through the missing-credential path.
+        return None
     username = credential.get("Username")
     secret = credential.get("Secret")
     if not isinstance(username, str) or not isinstance(secret, str) or not secret:
         return None
     return username, secret
+
+
+def _helper_login(helpers, host, server):
+    """Resolve the configured credential helper's login and its owner key."""
+    credential = None
+    owner = server
+    for helper, query in helpers:
+        # A registry-only key is stored under its server URL; a namespace key
+        # is queried as written.
+        credential = docker_helper_credentials(
+            helper, resolved_key(query, server), host
+        )
+        if credential is not None:
+            owner = written_key(query, server)
+            break
+    if credential is None and helpers and helpers[0][1] != host:
+        credential = docker_helper_credentials(helpers[0][0], host, host)
+        if credential is not None:
+            # The fallback answered for the image host; the credential still
+            # belongs to the namespace the helper was configured for.
+            owner = written_key(helpers[0][1], server)
+    return owner, credential
 
 
 def registry_auth_entries(images):
@@ -407,16 +465,7 @@ def registry_auth_entries(images):
             # The docker client configuration already carries this login.
             continue
         # A helper keyed for this destination wins over the global store.
-        credential = None
-        owner = server
-        helpers = configured_helpers(config, image)
-        for helper, query in helpers:
-            credential = docker_helper_credentials(helper, query, host)
-            if credential is not None:
-                owner = resolved_key(query, server)
-                break
-        if credential is None and helpers and helpers[0][1] != host:
-            credential = docker_helper_credentials(helpers[0][0], host, host)
+        owner, credential = _helper_login(configured_helpers(config, image), host, server)
         if credential is None:
             missing.append(host)
             continue
@@ -446,7 +495,7 @@ def registry_credentials(images):
         yield {}
         return
     with tempfile.TemporaryDirectory(prefix="registry-auth-") as temporary:
-        path = Path(temporary) / "config.json"
+        path = Path(temporary) / DOCKER_CONFIG_FILE
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w") as handle:
             json.dump({"auths": {**auths, **resolved}}, handle)
@@ -569,37 +618,37 @@ def main():
             else []
         )
         # Fail on missing logins before the multi-hundred-megabyte verification.
-        with registry_credentials(images) as registry_env:
-            with tempfile.TemporaryDirectory(prefix="verified-publication-") as temp:
-                directory = Path(temp)
-                manifest = verified_assets(gh, args.tag, directory)
-                if args.target == "containers":
-                    commands = container_commands(
-                        policy, manifest, directory, args.latest, registry_env
-                    )
-                else:
-                    commands = pypi_commands(policy, manifest, directory)
-                print(
-                    json.dumps(
-                        {
-                            "repository": gh.repo,
-                            "stable_tag": args.tag,
-                            "candidate": manifest["tag"],
-                            "commands": commands,
-                            "execute": args.execute,
-                        },
-                        indent=2,
-                    )
+        with (registry_credentials(images) as registry_env,
+              tempfile.TemporaryDirectory(prefix="verified-publication-") as temp):
+            directory = Path(temp)
+            manifest = verified_assets(gh, args.tag, directory)
+            if args.target == "containers":
+                commands = container_commands(
+                    policy, manifest, directory, args.latest, registry_env
                 )
-                if args.execute:
-                    for command in commands:
-                        # Commands come only from the verified builders above;
-                        # the resolved credentials stay scoped to skopeo.
-                        subprocess.run(  # nosec B603
-                            command,
-                            check=True,
-                            env=registry_environment(registry_env),
-                        )
+            else:
+                commands = pypi_commands(policy, manifest, directory)
+            print(
+                json.dumps(
+                    {
+                        "repository": gh.repo,
+                        "stable_tag": args.tag,
+                        "candidate": manifest["tag"],
+                        "commands": commands,
+                        "execute": args.execute,
+                    },
+                    indent=2,
+                )
+            )
+            if args.execute:
+                for command in commands:
+                    # Commands come only from the verified builders above;
+                    # the resolved credentials stay scoped to skopeo.
+                    subprocess.run(  # nosec B603
+                        command,
+                        check=True,
+                        env=registry_environment(registry_env),
+                    )
         return 0
     except (
         ReleaseError,

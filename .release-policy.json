@@ -76,7 +76,7 @@
         "value": "package"
       }
     ],
-    "toolkit_revision": "59fdf8a865dfc33eaf571af26979277158581edf",
+    "toolkit_revision": "4978df4e307ef77a8c56c3bdd0a30b5c275084fb",
     "required_build_receipts": [
       "release-inputs-package.json",
       "release-inputs-signature.json"
@@ -97,7 +97,7 @@
     }
   ],
   "fuzzing": {
-    "toolkit_ref": "59fdf8a865dfc33eaf571af26979277158581edf"
+    "toolkit_ref": "4978df4e307ef77a8c56c3bdd0a30b5c275084fb"
   },
   "change_scope": {
     "documentation_paths": [

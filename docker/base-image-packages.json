@@ -1,15 +1,15 @@
 {
   "schema": 1,
   "image": "python:3.14-slim",
-  "digest": "sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604",
-  "snapshot": "20261125T000000Z",
+  "digest": "sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e",
+  "snapshot": "20261209T000000Z",
   "packages": {
     "libc6": {
-      "image": "2.41-12+deb13u5",
-      "snapshot": "2.41-12+deb13u5"
+      "image": "2.41-12+deb13u6",
+      "snapshot": "2.41-12+deb13u6"
     },
     "libc6-dev": {
-      "snapshot": "2.41-12+deb13u5"
+      "snapshot": "2.41-12+deb13u6"
     },
     "zlib1g": {
       "image": "1:1.3.dfsg+really1.3.1-1+deb13u1",

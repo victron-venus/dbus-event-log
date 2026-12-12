@@ -20,6 +20,12 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC and SPEC.loader
 INSTALLER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(INSTALLER)
+
+# The installer's own snapshot stamp: a mutation of it must never be accepted as
+# the configured archive, so the fixtures derive both values from the pin itself.
+SNAPSHOT_STAMP = INSTALLER.SNAPSHOT.rstrip("/").rsplit("/", 1)[-1]
+SNAPSHOT_PREFIX = SNAPSHOT_STAMP.split("T", 1)[0] + "T"
+ALTERNATE_PREFIX = str(int(SNAPSHOT_STAMP[:8]) - 1) + "T"
 TEMPORARY = (
     "E: Failed to fetch https://snapshot.debian.org/example.deb "
     "TooManyRequests 503  No healthy backends [IP: 192.0.2.1 443]\n"
@@ -746,7 +752,7 @@ class TestOfficialPoolFallback(unittest.TestCase):
     def test_plan_rejects_untrusted_paths_hashes_architecture_and_duplicates(self) -> None:
         invalid = [
             self.plan.replace("https://snapshot.debian.org", "https://evil.invalid"),
-            self.plan.replace("20261125T", "20261126T"),
+            self.plan.replace(SNAPSHOT_PREFIX, ALTERNATE_PREFIX),
             self.plan.replace("pool/main/", "dists/main/"),
             self.plan.replace("pool/main/", "pool/main/../"),
             self.plan.replace("pool/main/", "pool/main/%2f"),
@@ -820,7 +826,7 @@ class TestOfficialPoolFallback(unittest.TestCase):
             good.rstrip("\n"),
             good.splitlines()[0],
             good.replace("snapshot.debian.org", "evil.invalid"),
-            good.replace("20261125T", "20261126T"),
+            good.replace(SNAPSHOT_PREFIX, ALTERNATE_PREFIX),
             good.replace("trixie/main", "bookworm/main"),
             good.replace("amd64", "arm64"),
             good.replace("libcc1-0 amd64 14.2.0-19", "Packages"),
@@ -973,7 +979,7 @@ class TestOfficialPoolFallback(unittest.TestCase):
 class TestConfiguredArchives(unittest.TestCase):
     """The recovery allowlist covers exactly the configured signed archives."""
 
-    SECURITY = "https://snapshot.debian.org/archive/debian-security/20261125T000000Z/"
+    SECURITY = "https://snapshot.debian.org/archive/debian-security/" + SNAPSHOT_STAMP + "/"
     DIGEST = "SHA256:" + hashlib.sha256(b"test").hexdigest()
 
     def test_equivalent_trusted_archive_locations_keep_exact_package_identity(self) -> None:
@@ -1001,7 +1007,7 @@ class TestConfiguredArchives(unittest.TestCase):
         plan = f"'{uri}' {name} 4 {self.DIGEST}\n"
         invalid = [
             alternate.replace("snapshot.debian.org", "evil.invalid"),
-            alternate.replace("20261125T", "20261126T"),
+            alternate.replace(SNAPSHOT_PREFIX, ALTERNATE_PREFIX),
             alternate.replace("pool/updates/main/", "pool/main/"),
             alternate.replace("u/util-linux/", "other/source/"),
             alternate.replace("u/util-linux/", "u/../util-linux/"),
@@ -1095,7 +1101,7 @@ class TestConfiguredArchives(unittest.TestCase):
             good.replace("/archive/debian-security/", "/archive/other/"),
             good.replace("snapshot.debian.org", "evil.invalid"),
             good.replace("snapshot.debian.org", "snapshot.debian.org:443"),
-            good.replace("20261125T", "20261126T"),
+            good.replace(SNAPSHOT_PREFIX, ALTERNATE_PREFIX),
             good.replace("trixie-security/main", "trixie-security/non-free"),
         ]
         for output in bad:
@@ -1110,7 +1116,7 @@ class TestConfiguredArchives(unittest.TestCase):
             self.SECURITY.replace("snapshot.debian.org", "evil.invalid")
             + "pool/updates/main/p/probe/"
             + name,
-            self.SECURITY.replace("20261125T", "20261126T") + "pool/updates/main/p/probe/" + name,
+            self.SECURITY.replace(SNAPSHOT_PREFIX, ALTERNATE_PREFIX) + "pool/updates/main/p/probe/" + name,
         ]
         for uri in paths:
             plan = f"'{uri}' {name} 4 {self.DIGEST}\n"

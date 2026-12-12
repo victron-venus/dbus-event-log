@@ -26,7 +26,8 @@ SPEC.loader.exec_module(MODULE)
 
 DIGEST = "sha256:" + "a" * 64
 REFERENCE = "python:3.14-slim@" + DIGEST
-SNAPSHOT = "20261125T000000Z"
+SNAPSHOT = "20261209T000000Z"
+# The preflight reads the same pin the build uses; keep the fixture on it.
 AVAILABLE = {
     "libc6": "2.41-12+deb13u5",
     "libc6-dev": "2.41-12+deb13u5",
@@ -143,7 +144,7 @@ def test_snapshot_refresh_without_inventory_update_fails(tmp_path: Path) -> None
         )
     _, problems = MODULE.verify(root)
     assert len(problems) == 1
-    assert "20261125T000000Z" in problems[0]
+    assert SNAPSHOT in problems[0]
     assert "20261201T000000Z" in problems[0]
 
 

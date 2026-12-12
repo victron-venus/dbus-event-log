@@ -1116,7 +1116,9 @@ class TestConfiguredArchives(unittest.TestCase):
             self.SECURITY.replace("snapshot.debian.org", "evil.invalid")
             + "pool/updates/main/p/probe/"
             + name,
-            self.SECURITY.replace(SNAPSHOT_PREFIX, ALTERNATE_PREFIX) + "pool/updates/main/p/probe/" + name,
+            self.SECURITY.replace(SNAPSHOT_PREFIX, ALTERNATE_PREFIX)
+            + "pool/updates/main/p/probe/"
+            + name,
         ]
         for uri in paths:
             plan = f"'{uri}' {name} 4 {self.DIGEST}\n"

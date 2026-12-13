@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Install once with --install, then run the same lint/type/test commands used by CI.
+# The one CI step with no local equivalent is the Codecov upload of coverage.xml
+# with fail_ci_if_error; this script only produces the file it uploads.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python_bin="${CI_PYTHON:-$PWD/.venv-ci/bin/python}"
+python_version="${CI_PYTHON_VERSION:-3.12}"
 if [[ "${1:-}" == --install ]]; then
-  UV_PROJECT_ENVIRONMENT=.venv-ci uv sync --locked --only-group build --no-install-workspace --no-install-local --no-build --python 3.11
-  UV_PROJECT_ENVIRONMENT=.venv-ci uv sync --locked --extra dev --group build --no-build-isolation --python 3.11
+  UV_PROJECT_ENVIRONMENT=.venv-ci uv sync --locked --only-group build --no-install-workspace --no-install-local --no-build --python "$python_version"
+  UV_PROJECT_ENVIRONMENT=.venv-ci uv sync --locked --extra dev --group build --no-build-isolation --python "$python_version"
   uv pip install --python "$python_bin" --require-hashes --only-binary=:all: -r .github/requirements-bandit-1.9.2.txt
   exit 0
 fi
@@ -19,6 +22,14 @@ if [[ "${1:-}" == security ]]; then
   trivy fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL --exit-code 1 --skip-dirs .git,.venv,.venv-ci,release-dist,dist,build .
   exit 0
 fi
+# A prepared interpreter must be the one .github/workflows/ci.yml tests.
+"$python_bin" - "$python_version" <<'PY'
+import sys
+
+expected = sys.argv[1].split(".")
+if list(map(int, sys.version_info[: len(expected)])) != list(map(int, expected)):
+    sys.exit(f"scripts/ci.sh needs Python {sys.argv[1]}, found {sys.version.split()[0]}")
+PY
 "$python_bin" -m ruff check .
 "$python_bin" -m ruff format --check .
 "$python_bin" -m mypy .

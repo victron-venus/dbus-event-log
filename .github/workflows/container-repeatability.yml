@@ -35,7 +35,7 @@ jobs:
       - name: Prepare identical nonpublished diagnostic plan
         run: |
           python3 scripts/check_container_repeatability.py prepare
-          python3 scripts/version_plan.py sync --plan .release-plan.json
+          python3 scripts/apply_release_plan.py --plan .release-plan.json
       - name: Record memory before the native build
         continue-on-error: true
         env:
@@ -87,7 +87,7 @@ jobs:
       - name: Verify the exact native inputs and preserve original provenance
         run: |
           python3 scripts/check_container_repeatability.py prepare
-          python3 scripts/version_plan.py sync --plan .release-plan.json
+          python3 scripts/apply_release_plan.py --plan .release-plan.json
           mkdir release-dist
           touch release-dist/SHA256SUMS
           bash scripts/package-container.sh

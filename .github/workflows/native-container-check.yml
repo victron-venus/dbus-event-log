@@ -39,14 +39,18 @@ jobs:
           root = Path.cwd()
           sys.path.insert(0, str(root / "scripts"))
           import version_plan
+          import version_state
 
           # The public pure API never contacts GitHub or changes release state.
           # beta.1 is a disposable validation identity, not an allocated sequence.
           subprocess.run(["git", "diff", "--exit-code", "HEAD", "--"], check=True)
           source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           policy = json.loads((root / ".release-policy.json").read_text())
-          base = version_plan.read_base_version(root, policy)
-          version_plan.check_base_versions(root, policy, base)
+          base = version_state.base_version(root, policy)
+          if (policy.get("version_state") or {}).get("file"):
+              version_state.check(root, policy)
+          else:
+              version_plan.check_base_versions(root, policy, base)
           plan = version_plan.create_plan(base, "beta", 1, source, policy)
           version_plan.validate_plan(plan, policy, os.environ["EXPECTED_SOURCE_SHA"])
           version_plan.verify_checkout(root, policy, plan)

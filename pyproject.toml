@@ -1,6 +1,6 @@
 [project]
 name = "dbus-event-log"
-version = "0.2.8"
+version = "0.0.0+state"
 description = "Temporary D-Bus troubleshooting capture of signals, method calls and replies"
 readme = "README.md"
 requires-python = ">=3.11"

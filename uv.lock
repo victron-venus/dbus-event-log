@@ -356,7 +356,7 @@ wheels = [
 
 [[package]]
 name = "dbus-event-log"
-version = "0.2.8"
+version = "0.0.0+state"
 source = { editable = "." }
 dependencies = [
     { name = "click" },

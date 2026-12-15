@@ -15,6 +15,7 @@ if TYPE_CHECKING or __package__:
 else:
     import release_provenance
     import version_plan
+import version_state
 
 IMAGE = "dbus-event-log-container.oci.tar"
 
@@ -26,7 +27,7 @@ def prepare(root: Path) -> dict[str, Any]:
     source = subprocess.check_output(  # nosec B603, B607
         ["git", "rev-parse", "HEAD"], cwd=root, text=True
     ).strip()
-    base = version_plan.read_base_version(root, policy)
+    base = version_state.base_version(root, policy)
     plan = version_plan.create_plan(base, "beta", 1, source, policy, 1)
     (root / ".release-plan.json").write_text(json.dumps(plan, indent=2) + "\n")
     return plan

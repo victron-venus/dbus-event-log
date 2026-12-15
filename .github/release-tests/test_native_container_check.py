@@ -26,7 +26,12 @@ class NativeValidationPlanTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         (self.root / "scripts").mkdir()
-        for name in ("version_plan.py", "release_control.py", "async_process.py"):
+        for name in (
+            "version_plan.py",
+            "version_state.py",
+            "release_control.py",
+            "async_process.py",
+        ):
             shutil.copyfile(ROOT / "scripts" / name, self.root / "scripts" / name)
         self.policy = {
             "repository": "example/native-check",

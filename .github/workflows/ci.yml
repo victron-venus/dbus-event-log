@@ -33,7 +33,7 @@ jobs:
 
   ci:
     name: CI
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@362851f6f45551bbe959027225baa16e252893a8
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@ed6c5d3e09088c8746877c2a7944ded4783562d0
     with:
       gate-name: CI
       python-version: '3.12'

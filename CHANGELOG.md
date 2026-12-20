@@ -1,6 +1,20 @@
 # Changelog
 
-## [0.2.8] - Unreleased
+## [0.2.9] - Unreleased
+
+### Changed
+
+- raise the base version to 0.2.9 so the next publication can be cut; the tree is unchanged from the 0.2.8 release apart from the version line.
+
+### Upgrade
+
+No configuration or data migration is required. Use the existing update procedure and retain the previous release for rollback.
+
+### Security
+
+No security-relevant input changes: certificate and hostname verification stay enabled and the pinned dependency and image inputs are unchanged.
+
+0.2.8] - Unreleased
 
 ### Changed
 

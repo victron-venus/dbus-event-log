@@ -1,6 +1,20 @@
 # Changelog
 
-## [0.2.9] - Unreleased
+## [0.2.10] - Unreleased
+
+### Changed
+
+- No commit has merged since `v0.2.9` was published.
+
+### Upgrade
+
+TODO(release-owner)
+
+### Security
+
+TODO(release-owner)
+
+## [0.2.9] - 2026-12-20
 
 ### Changed
 

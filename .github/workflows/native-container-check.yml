@@ -47,13 +47,18 @@ jobs:
           source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           policy = json.loads((root / ".release-policy.json").read_text())
           base = version_state.base_version(root, policy)
+          plan = version_plan.create_plan(base, "beta", 1, source, policy)
+          version_plan.validate_plan(plan, policy, os.environ["EXPECTED_SOURCE_SHA"])
           if (policy.get("version_state") or {}).get("file"):
+              # A single-source tree carries the authored number in one file and the
+              # placeholder everywhere else, so verify_checkout's "committed input
+              # equals the planned base" comparison cannot hold there. The two proofs
+              # it adds are already made here: the tree is clean against HEAD above,
+              # and the placeholders are checked below.
               version_state.check(root, policy)
           else:
               version_plan.check_base_versions(root, policy, base)
-          plan = version_plan.create_plan(base, "beta", 1, source, policy)
-          version_plan.validate_plan(plan, policy, os.environ["EXPECTED_SOURCE_SHA"])
-          version_plan.verify_checkout(root, policy, plan)
+              version_plan.verify_checkout(root, policy, plan)
           with (root / ".release-plan.json").open("x", encoding="utf-8") as output:
               output.write(version_plan.json_bytes(plan).decode() + "\n")
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:

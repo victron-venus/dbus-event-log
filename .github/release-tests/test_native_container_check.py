@@ -180,6 +180,65 @@ class NativeValidationPlanTests(unittest.TestCase):
         self.assertFalse((self.root / ".release-plan.json").exists())
         self.assertFalse(self.output.exists())
 
+    def make_single_source(self):
+        """Replace the fixture with a tree that declares one authored number."""
+        self.policy = {
+            "repository": "example/native-check",
+            "mode": "release",
+            "version_file": "VERSION",
+            "versioning": {
+                "schema": 1,
+                "promotion": "promote-bytes",
+                "files": [
+                    {"path": "VERSION", "format": "text", "value": "package"},
+                    {"path": "companion", "format": "text", "value": "package"},
+                ],
+            },
+            "version_state": {"file": "VERSION"},
+        }
+        (self.root / ".release-policy.json").write_text(json.dumps(self.policy))
+        (self.root / "VERSION").write_text("1.2.3\n")
+        (self.root / "companion").write_text("0.0.0+state\n")
+        self.commit("single-source fixture", ".release-policy.json", "VERSION", "companion")
+        self.source = self.git("rev-parse", "HEAD").stdout.strip()
+
+    def commit(self, message, *paths):
+        """Commit fixture paths with the fixture identity."""
+        self.git("add", *paths)
+        self.git(
+            "-c",
+            "user.name=Native validation test",
+            "-c",
+            "user.email=native-validation@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            message,
+        )
+
+    def test_single_source_tree_freezes_a_placeholder_plan(self):
+        """A version_state tree carries placeholders, not the planned base."""
+        self.make_single_source()
+        result = self.prepare()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads((self.root / ".release-plan.json").read_text())
+        self.assertEqual(plan["base_version"], "1.2.3")
+        self.assertEqual(plan["version"], "1.2.3-beta.1")
+        self.assertEqual(self.output.read_text(), "version=1.2.3\n")
+
+    def test_single_source_tree_still_refuses_a_literal_base(self):
+        """The state path must not accept an input that dropped its placeholder."""
+        self.make_single_source()
+        (self.root / "companion").write_text("1.2.3\n")
+        self.commit("literal base", "companion")
+        self.source = self.git("rev-parse", "HEAD").stdout.strip()
+        result = self.prepare()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("placeholder", result.stderr)
+        self.assertFalse((self.root / ".release-plan.json").exists())
+        self.assertFalse(self.output.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

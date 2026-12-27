@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "source": "venus-os-ci-toolkit/scripts/install_release.py",
-  "revision": "d31a7e0297069e2ea8d7f8c0ebe445ab059fd471",
+  "revision": "1848c1ca0c4b2e3e02971b6cea2f77e5e82e8e17",
   "channel": "stable",
   "files": {
     ".githooks/commit-msg": "be8170622f15f3fac8f63f93bfb11ba07e69e7499dd8e55dcff05aec9c0828c7",
@@ -56,7 +56,7 @@
     ".github/workflow-tests/test_merger_transport_pairing.py": "f51486ca1fe2bba780294aa733baef2ec5663a854dfcdede40ebb79a9585bac2",
     ".github/workflow-tests/test_workflow_yaml_contracts.py": "28cf5d9aad6d6a2850b027b0e2e1ee0c773208265c3784e256ed648cee8e2928",
     ".github/workflows/quality-gate.yml": "ea3eecf28b5b56f78d2b1f555cf8f4639c39e849319c04814e34d157bad1d464",
-    ".github/workflows/release-pipeline.yml": "aac9c4d5fe5b643a1b2989ffbb5675e82dc6029314c4401dda2874dcc038bd52",
+    ".github/workflows/release-pipeline.yml": "930294685d7ddd2fff3b4960d87a0cee54f044755e783e39e07eaa69a8689688",
     ".github/workflows/toolkit-drift.yml": "61cf33974b49e4890583695393371ab90285fa5073e45d8dd4bf12688336f8d9",
     ".gitignore": "84215344155d3b7a513f9fbeba14be25538f1cd0cda015fb487ef0bff8e9b817",
     ".sonarcloud.properties": "af8d19bbf9847c62414331da26d2b7a769666caa2ea50ee4db6824d9a8ed87ae",
@@ -75,7 +75,7 @@
     "scripts/apply_release_plan.py": "f7e71528e2abf82f15a6d602f5b3e15d4b28674392ffaf9b0ecb53ce762f8ab8",
     "scripts/assemble_native_container.py": "da98f206cf846ebd0561bafc7992451212763f937d4c701e729a7738d93aa00c",
     "scripts/async_process.py": "38add2beeba6d2261546c107e8f24c6f7644874ecdebc94db4547088b1462b31",
-    "scripts/attribution-allowlist.txt": "84827f5236b352df692cc2e8793ea4625e5e5ad42cfb3b09abd03e06afa98669",
+    "scripts/attribution-allowlist.txt": "80587a64619e2123053fb0b74cb75aa56a0f0360b6b1db1cb6e16b0cc781406d",
     "scripts/build_release_signer.py": "ae51ebb6fb1f85534c3426dac362d6c9fb7fd9a8893793cdbab7153f1251f177",
     "scripts/change_scope.py": "bbe924d8a807a0bfb0c8560b81c7664571568a6ee067fcad290821eef504ebc6",
     "scripts/check_agent_config.py": "45b95e337496046fd64a4d7254d500a08e20e4f7731335676b9bc3a6334048ed",

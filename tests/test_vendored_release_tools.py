@@ -177,8 +177,8 @@ class NativeInstallerTests(unittest.TestCase):
         ):
             NATIVE_INSTALLER.build("pycairo")
         shutil.rmtree(self.root / "pycairo")
-        self.wheels.joinpath("one.whl").write_bytes(b"1")
-        self.wheels.joinpath("two.whl").write_bytes(b"2")
+        self.wheels.joinpath("pycairo-1.whl").write_bytes(b"1")
+        self.wheels.joinpath("pycairo-2.whl").write_bytes(b"2")
         with (
             patch.object(NATIVE_INSTALLER, "pip"),
             self.assertRaisesRegex(RuntimeError, "native wheel"),

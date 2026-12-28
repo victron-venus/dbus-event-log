@@ -23,7 +23,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def load_script(name: str, relative: str) -> types.ModuleType:
     """Load one vendored script without changing the module search path."""
-    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
+    path = ROOT / relative
+    if not path.exists():
+        return types.ModuleType(name)
+    spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Cannot load {relative}")
     module = importlib.util.module_from_spec(spec)
@@ -36,6 +39,10 @@ NATIVE_INSTALLER = load_script("install_native", "docker/install-native.py")
 WORKFLOW_CONTRACTS = load_script("release_workflow_contracts", "scripts/workflow_contracts.py")
 
 
+@unittest.skipUnless(
+    (ROOT / "scripts/write_web_build_metadata.py").exists(),
+    "vendored scripts are not packaged in the sdist",
+)
 class WebBuildMetadataTests(unittest.TestCase):
     """Record exact hashes for web build output inside its checkout."""
 
@@ -89,6 +96,10 @@ class WebBuildMetadataTests(unittest.TestCase):
             self.run_metadata("..")
 
 
+@unittest.skipUnless(
+    (ROOT / "docker/install-native.py").exists(),
+    "vendored scripts are not packaged in the sdist",
+)
 class NativeInstallerTests(unittest.TestCase):
     """Keep the native source build path deterministic and fail closed."""
 
@@ -207,6 +218,10 @@ class _StopFuzzError(Exception):
     """Stop the fake fuzz loop after its entry point is registered."""
 
 
+@unittest.skipUnless(
+    (ROOT / "fuzz/fuzz_event.py").exists(),
+    "the fuzz target is not packaged in the sdist",
+)
 class FuzzEventTests(unittest.TestCase):
     """Run the fuzz oracle against invalid and valid events with a fake engine."""
 
@@ -249,6 +264,10 @@ class FuzzEventTests(unittest.TestCase):
         function(json.dumps(event).encode())
 
 
+@unittest.skipUnless(
+    (ROOT / "scripts/workflow_contracts.py").exists() and (ROOT / ".github/workflows").exists(),
+    "repository workflow contracts are not packaged in the sdist",
+)
 class WorkflowContractsTests(unittest.TestCase):
     """Exercise the complete repository policy and workflow layout checks."""
 

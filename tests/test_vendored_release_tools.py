@@ -398,13 +398,16 @@ class WorkflowContractsTests(unittest.TestCase):
             WORKFLOW_CONTRACTS.validate_platform_scope({native: workflow})
 
     def test_pull_request_types_and_codeql_pins_cover_edge_cases(self) -> None:
-        types = WORKFLOW_CONTRACTS.pull_request_types
-        self.assertIsNone(types({"on": "push"}))
-        self.assertEqual(types({"on": {"push": {}}}), set())
-        self.assertIsNone(types({"on": {"pull_request": None}}))
-        self.assertIsNone(types({"on": {"pull_request": ["opened"]}}))
-        self.assertIsNone(types({"on": {"pull_request": {"types": []}}}))
-        self.assertEqual(types({"on": {"pull_request": {"types": ["closed"]}}}), {"closed"})
+        pull_request_types = WORKFLOW_CONTRACTS.pull_request_types
+        self.assertIsNone(pull_request_types({"on": "push"}))
+        self.assertEqual(pull_request_types({"on": {"push": {}}}), set())
+        self.assertIsNone(pull_request_types({"on": {"pull_request": None}}))
+        self.assertIsNone(pull_request_types({"on": {"pull_request": ["opened"]}}))
+        self.assertIsNone(pull_request_types({"on": {"pull_request": {"types": []}}}))
+        self.assertEqual(
+            pull_request_types({"on": {"pull_request": {"types": ["closed"]}}}),
+            {"closed"},
+        )
         closing = WORKFLOW_CONTRACTS.is_closing_only(
             {"on": {"pull_request": {"types": ["closed"]}}}
         )
